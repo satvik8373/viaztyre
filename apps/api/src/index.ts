@@ -1,8 +1,4 @@
-import 'dotenv/config';
 import express from 'express';
-import { getDb, initSchema, initSqlEngine } from './db/connection.js';
-import { seedDatabase } from './db/seed.js';
-import { createApp } from './app.js';
 
 const rootApp = express();
 let innerAppPromise: Promise<express.Express> | null = null;
@@ -11,6 +7,11 @@ rootApp.use(async (req, res, next) => {
   try {
     if (!innerAppPromise) {
       innerAppPromise = (async () => {
+        const [{ getDb, initSchema, initSqlEngine }, { seedDatabase }, { createApp }] = await Promise.all([
+          import('./db/connection.js'),
+          import('./db/seed.js'),
+          import('./app.js'),
+        ]);
         await initSqlEngine();
         const db = getDb();
         initSchema(db);
