@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+apps/api/data/
+*.db
+*.db-shm
+*.db-wal
+apps/mobile/.dart_tool/
+apps/mobile/build/
+apps/mobile/.flutter-plugins
+apps/mobile/.flutter-plugins-dependencies
+.DS_Store

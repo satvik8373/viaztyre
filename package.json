@@ -1,0 +1,14 @@
+{
+  "name": "viaz-tyres-marketing-erp",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev:api": "pnpm --filter @viaz/api dev",
+    "dev:web": "pnpm --filter @viaz/web dev",
+    "build:api": "pnpm --filter @viaz/api build",
+    "build:web": "pnpm --filter @viaz/web build",
+    "test:api": "pnpm --filter @viaz/api test",
+    "typecheck": "pnpm --filter @viaz/api typecheck && pnpm --filter @viaz/web typecheck",
+    "lint": "pnpm --filter @viaz/web lint"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "Viaz Tyres Limited — Marketing ERP",
+  "short_name": "Viaz ERP",
+  "description": "Enterprise field sales, dealer CRM, orders, collections, and GPS operations console for Viaz Tyres Limited.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#202832",
+  "background_color": "#F5F6F7",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
