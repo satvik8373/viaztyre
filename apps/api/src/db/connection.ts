@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const defaultDbPath = path.resolve(__dirname, '../../data/viaz_erp.db');
+const defaultDbPath = process.env.VERCEL
+  ? '/tmp/viaz_erp.db'
+  : path.resolve(__dirname, '../../data/viaz_erp.db');
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -26,7 +28,15 @@ export function getDb(customPath?: string): DatabaseSync {
 }
 
 export function initSchema(db: DatabaseSync): void {
-  const schemaPath = path.resolve(__dirname, '../../../../database/schema.sql');
+  const candidates = [
+    path.resolve(__dirname, '../../../../database/schema.sql'),
+    path.resolve(process.cwd(), '../../database/schema.sql'),
+    path.resolve(process.cwd(), 'database/schema.sql'),
+  ];
+  const schemaPath = candidates.find((p) => fs.existsSync(p));
+  if (!schemaPath) {
+    throw new Error('Could not locate database/schema.sql');
+  }
   const sql = fs.readFileSync(schemaPath, 'utf8');
   db.exec(sql);
 }

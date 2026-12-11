@@ -1,21 +1,28 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "pnpm install --no-frozen-lockfile",
-  "buildCommand": "pnpm --filter @viaz/web build",
-  "outputDirectory": "apps/web/dist",
-  "functions": {
-    "api/index.ts": {
-      "includeFiles": "database/schema.sql"
+  "services": {
+    "api": {
+      "root": "apps/api",
+      "framework": "express",
+      "entrypoint": "src/index.ts"
+    },
+    "web": {
+      "root": "apps/web",
+      "framework": "vite"
     }
   },
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "/api/index"
+      "destination": {
+        "service": "api"
+      }
     },
     {
-      "source": "/((?!api/|assets/|viaz-logo\\.png|viaz-favicon\\.png|favicon\\.ico|favicon\\.png|icon-192\\.png|icon-512\\.png|manifest\\.webmanifest|sw\\.js).*)",
-      "destination": "/index.html"
+      "source": "/(.*)",
+      "destination": {
+        "service": "web"
+      }
     }
   ]
 }
