@@ -5,8 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { SCHEMA_SQL } from './schemaSql.js';
 
 const require = createRequire(import.meta.url);
-const initSqlJs = require('sql.js/dist/sql-wasm-inline.js') as () => Promise<any>;
-const SQL = await initSqlJs();
+let SQL: any = null;
+
+export async function initSqlEngine(): Promise<void> {
+  if (!SQL) {
+    const initSqlJs = require('sql.js/dist/sql-wasm-inline.js') as () => Promise<any>;
+    SQL = await initSqlJs();
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultDbPath = process.env.VERCEL
@@ -24,6 +30,9 @@ export class SqliteDb {
   private filePath: string;
 
   constructor(dbPath: string) {
+    if (!SQL) {
+      throw new Error('SQL engine not initialized. Call await initSqlEngine() first.');
+    }
     this.filePath = dbPath;
     if (dbPath !== ':memory:' && fs.existsSync(dbPath)) {
       const buf = fs.readFileSync(dbPath);

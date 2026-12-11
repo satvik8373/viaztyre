@@ -1,7 +1,7 @@
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import type { DatabaseSync } from './connection.js';
-import { getDb, initSchema } from './connection.js';
+import { getDb, initSchema, initSqlEngine, type DatabaseSync } from './connection.js';
 
 export function seedDatabase(db: DatabaseSync): void {
   const now = new Date();
@@ -346,6 +346,7 @@ export function seedDatabase(db: DatabaseSync): void {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('seed.ts')) {
+  await initSqlEngine();
   const db = getDb();
   initSchema(db);
   seedDatabase(db);

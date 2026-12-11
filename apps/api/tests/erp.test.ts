@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { getDb, initSchema } from '../src/db/connection.js';
+import { getDb, initSchema, initSqlEngine } from '../src/db/connection.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { createApp } from '../src/app.js';
 
 process.env.NODE_ENV = 'test';
 process.env.IGNORE_WORK_WINDOW = 'true';
 
+await initSqlEngine();
 const db = getDb(':memory:');
 initSchema(db);
 seedDatabase(db);
