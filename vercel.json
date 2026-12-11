@@ -5,7 +5,7 @@
       "root": "apps/api",
       "framework": "express",
       "buildCommand": "pnpm build",
-      "entrypoint": "dist/index.cjs"
+      "entrypoint": "dist/index.js"
     },
     "web": {
       "root": "apps/web",
