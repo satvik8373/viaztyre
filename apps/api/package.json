@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "build": "tsc --noEmit && esbuild src/index.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist/index.cjs",
+    "build": "tsc --noEmit && esbuild src/index.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist/index.cjs --footer:js=\"if(module.exports&&module.exports.default){const d=module.exports.default;module.exports=d;module.exports.default=d;}\"",
     "start": "node dist/index.cjs",
     "seed": "tsx src/db/seed.ts",
     "typecheck": "tsc --noEmit",
