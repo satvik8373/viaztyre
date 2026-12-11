@@ -71,6 +71,7 @@ export function LoginPage() {
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   placeholder="owner@viaztyres.com or 9825000001"
+                  autoComplete="username"
                   className="pl-9"
                   required
                 />
@@ -86,6 +87,7 @@ export function LoginPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
+                  autoComplete="current-password"
                   className="pl-9"
                   required
                 />

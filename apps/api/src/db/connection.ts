@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SCHEMA_SQL } from './schemaSql.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultDbPath = process.env.VERCEL
@@ -20,7 +21,9 @@ export function getDb(customPath?: string): DatabaseSync {
   }
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  if (!process.env.VERCEL && dbPath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   if (!customPath) {
     dbInstance = db;
   }
@@ -28,17 +31,7 @@ export function getDb(customPath?: string): DatabaseSync {
 }
 
 export function initSchema(db: DatabaseSync): void {
-  const candidates = [
-    path.resolve(__dirname, '../../../../database/schema.sql'),
-    path.resolve(process.cwd(), '../../database/schema.sql'),
-    path.resolve(process.cwd(), 'database/schema.sql'),
-  ];
-  const schemaPath = candidates.find((p) => fs.existsSync(p));
-  if (!schemaPath) {
-    throw new Error('Could not locate database/schema.sql');
-  }
-  const sql = fs.readFileSync(schemaPath, 'utf8');
-  db.exec(sql);
+  db.exec(SCHEMA_SQL);
 }
 
 export function closeDb(): void {
