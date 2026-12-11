@@ -1,23 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 import { SCHEMA_SQL } from './schemaSql.js';
 
-const require = createRequire(import.meta.url);
 let SQL: any = null;
 
 export async function initSqlEngine(): Promise<void> {
   if (!SQL) {
-    const initSqlJs = require('sql.js/dist/sql-wasm-inline.js') as () => Promise<any>;
+    const mod = (await import('sql.js/dist/sql-wasm-inline.js')) as { default?: () => Promise<any> };
+    const initSqlJs = mod.default || (mod as unknown as () => Promise<any>);
     SQL = await initSqlJs();
   }
 }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultDbPath = process.env.VERCEL
   ? '/tmp/viaz_erp.db'
-  : path.resolve(__dirname, '../../data/viaz_erp.db');
+  : path.resolve(process.cwd(), 'data/viaz_erp.db');
 
 export interface PreparedStatement {
   get(...params: any[]): Record<string, unknown> | undefined;
