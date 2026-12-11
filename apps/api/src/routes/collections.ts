@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from '../db/connection.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, resolveScopedStaffId, type AuthedRequest } from '../middleware/auth.js';
 import { createNotification, writeAuditLog } from '../utils/audit.js';

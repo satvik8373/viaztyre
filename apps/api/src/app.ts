@@ -3,7 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from './db/connection.js';
 import { correlationMiddleware, errorHandler } from './middleware/error.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createStaffRouter } from './routes/staff.js';

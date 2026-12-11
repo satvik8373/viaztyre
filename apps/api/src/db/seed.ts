@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from './connection.js';
 import { getDb, initSchema } from './connection.js';
 
 export function seedDatabase(db: DatabaseSync): void {

@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from '../db/connection.js';
 import { ApiError } from './error.js';
 
 export type UserRole = 'owner' | 'admin' | 'manager' | 'staff' | 'accounts';
