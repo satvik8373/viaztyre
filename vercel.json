@@ -4,8 +4,7 @@
     "api": {
       "root": "apps/api",
       "framework": "express",
-      "buildCommand": "pnpm build",
-      "entrypoint": "dist/index.js"
+      "entrypoint": "vercel-entry.cjs"
     },
     "web": {
       "root": "apps/web",
