@@ -10,8 +10,8 @@ export function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
   const [mode, setMode] = React.useState<'login' | 'forgot'>('login');
-  const [identifier, setIdentifier] = React.useState('');
-  const [password, setPassword] = React.useState('');
+  const [identifier, setIdentifier] = React.useState('owner@viaztyres.com');
+  const [password, setPassword] = React.useState('Viaz@2026');
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [forgotMsg, setForgotMsg] = React.useState<string | null>(null);
@@ -120,10 +120,32 @@ export function LoginPage() {
               </span>
             </div>
 
-            <div className="mt-4 rounded-md border border-[#E6E8EB] bg-[#F5F6F7] p-3 text-[11px] text-[#68717D]">
-              <p className="font-semibold text-[#202832]">Demo Credentials (Password: Viaz@2026)</p>
-              <p className="mt-1">Owner: owner@viaztyres.com • Manager: manager@viaztyres.com</p>
-              <p>Accounts: accounts@viaztyres.com • Staff: arjun@viaztyres.com</p>
+            <div className="mt-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-[11px] text-[#68717D]">
+              <p className="font-semibold text-[#202832]">Quick-Fill Role (Password: Viaz@2026)</p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {[
+                  { label: 'Owner', email: 'owner@viaztyres.com' },
+                  { label: 'Manager', email: 'manager@viaztyres.com' },
+                  { label: 'Accounts', email: 'accounts@viaztyres.com' },
+                  { label: 'Staff', email: 'arjun@viaztyres.com' },
+                ].map((preset) => (
+                  <button
+                    key={preset.email}
+                    type="button"
+                    onClick={() => {
+                      setIdentifier(preset.email);
+                      setPassword('Viaz@2026');
+                    }}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      identifier === preset.email
+                        ? 'border-[#FF6900] bg-[#FFF3EA] text-[#C2530A]'
+                        : 'border-[#E2E8F0] bg-white text-[#475569] hover:bg-[#F1F5F9]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </form>
         ) : (
