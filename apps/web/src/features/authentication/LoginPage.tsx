@@ -49,7 +49,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#F5F6F7] px-4 py-10">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[#F5F6F7] px-4 pt-[calc(2rem+env(safe-area-inset-top))] pb-[calc(2rem+env(safe-area-inset-bottom))]">
       <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[#E2E8F0] bg-white shadow-card">
         <div className="flex items-center justify-between bg-[#141A21] px-6 py-4 text-white">
           <img src="/viaz-logo.png" alt="Viaz Tyres Limited" className="h-9 w-auto object-contain" />

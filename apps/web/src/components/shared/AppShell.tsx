@@ -294,28 +294,30 @@ export function Topbar({ onOpenMenu }: { onOpenMenu: () => void }) {
   });
 
   return (
-    <header className="sticky top-0 z-30 flex h-[56px] items-center justify-between border-b border-[#E2E8F0] bg-white px-3 sm:px-4 lg:px-6">
-      <div className="flex items-center gap-2.5">
-        <button
-          onClick={onOpenMenu}
-          className="flex h-10 w-10 items-center justify-center rounded-lg text-[#202832] hover:bg-[#F8FAFC] lg:hidden"
-          aria-label="Open navigation"
-        >
-          <Menu className="h-5 w-5" strokeWidth={1.75} />
-        </button>
-        <div className="flex items-center rounded-lg bg-[#141A21] px-2.5 py-1 lg:hidden">
-          <img src="/viaz-logo.png" alt="Viaz Tyres" className="h-5 w-auto object-contain" />
+    <header className="sticky top-0 z-30 border-b border-[#E2E8F0] bg-white pt-[env(safe-area-inset-top)]">
+      <div className="flex h-[56px] items-center justify-between px-3 sm:px-4 lg:px-6">
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={onOpenMenu}
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-[#202832] hover:bg-[#F8FAFC] lg:hidden"
+            aria-label="Open navigation"
+          >
+            <Menu className="h-5 w-5" strokeWidth={1.75} />
+          </button>
+          <div className="flex items-center rounded-lg bg-[#141A21] px-2.5 py-1 lg:hidden">
+            <img src="/viaz-logo.png" alt="Viaz Tyres" className="h-5 w-auto object-contain" />
+          </div>
+          <span className="hidden text-xs font-medium text-[#68717D] lg:inline">
+            Viaz Tyres Limited • Field &amp; Commercial Operations (IST)
+          </span>
         </div>
-        <span className="hidden text-xs font-medium text-[#68717D] lg:inline">
-          Viaz Tyres Limited • Field &amp; Commercial Operations (IST)
-        </span>
-      </div>
-      <div className="flex items-center gap-2">
-        <OfflineSyncIndicator online={navigator.onLine} />
-        <NotificationPanel
-          notifications={notifRes?.data ?? []}
-          onMarkRead={(id) => markRead.mutate(id)}
-        />
+        <div className="flex items-center gap-2">
+          <OfflineSyncIndicator online={navigator.onLine} />
+          <NotificationPanel
+            notifications={notifRes?.data ?? []}
+            onMarkRead={(id) => markRead.mutate(id)}
+          />
+        </div>
       </div>
     </header>
   );
@@ -373,32 +375,34 @@ export function MobileBottomNav({ onOpenMenu }: { onOpenMenu: () => void }) {
   return (
     <nav
       aria-label="Mobile navigation"
-      className="fixed inset-x-0 bottom-0 z-40 flex h-[68px] items-center justify-around border-t border-[#E2E8F0] bg-white px-2 pb-[env(safe-area-inset-bottom)] shadow-[0_-2px_10px_rgba(16,24,40,0.05)] lg:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E2E8F0] bg-white pb-[env(safe-area-inset-bottom)] shadow-[0_-2px_10px_rgba(16,24,40,0.05)] lg:hidden"
     >
-      <NavLink to="/" end className={itemClass}>
-        <LayoutDashboard className="h-[18px] w-[18px]" strokeWidth={1.85} />
-        <span>Home</span>
-      </NavLink>
-      <NavLink to="/dealers" className={itemClass}>
-        <Store className="h-[18px] w-[18px]" strokeWidth={1.85} />
-        <span>Dealers</span>
-      </NavLink>
-      <NavLink to="/orders" className={itemClass}>
-        <ShoppingCart className="h-[18px] w-[18px]" strokeWidth={1.85} />
-        <span>Orders</span>
-      </NavLink>
-      <NavLink to="/collections" className={itemClass}>
-        <IndianRupee className="h-[18px] w-[18px]" strokeWidth={1.85} />
-        <span>Collect</span>
-      </NavLink>
-      <button
-        type="button"
-        onClick={onOpenMenu}
-        className="flex min-h-[48px] min-w-[60px] flex-col items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-[11px] font-semibold text-[#64748B] transition-colors hover:text-[#202832] active:scale-95"
-      >
-        <Menu className="h-[18px] w-[18px]" strokeWidth={1.85} />
-        <span>More</span>
-      </button>
+      <div className="flex h-16 items-center justify-around px-2">
+        <NavLink to="/" end className={itemClass}>
+          <LayoutDashboard className="h-[18px] w-[18px]" strokeWidth={1.85} />
+          <span>Home</span>
+        </NavLink>
+        <NavLink to="/dealers" className={itemClass}>
+          <Store className="h-[18px] w-[18px]" strokeWidth={1.85} />
+          <span>Dealers</span>
+        </NavLink>
+        <NavLink to="/orders" className={itemClass}>
+          <ShoppingCart className="h-[18px] w-[18px]" strokeWidth={1.85} />
+          <span>Orders</span>
+        </NavLink>
+        <NavLink to="/collections" className={itemClass}>
+          <IndianRupee className="h-[18px] w-[18px]" strokeWidth={1.85} />
+          <span>Collect</span>
+        </NavLink>
+        <button
+          type="button"
+          onClick={onOpenMenu}
+          className="flex min-h-[48px] min-w-[60px] flex-col items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-[11px] font-semibold text-[#64748B] transition-colors hover:text-[#202832] active:scale-95"
+        >
+          <Menu className="h-[18px] w-[18px]" strokeWidth={1.85} />
+          <span>More</span>
+        </button>
+      </div>
     </nav>
   );
 }
@@ -416,7 +420,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar onOpenMenu={() => setSidebarOpen(true)} />
-        <main className="flex-1 p-4 pb-24 lg:p-6 lg:pb-6">{children}</main>
+        <main className="flex-1 p-4 pb-[calc(5.5rem+env(safe-area-inset-bottom))] lg:p-6 lg:pb-6">{children}</main>
       </div>
       <MobileBottomNav onOpenMenu={() => setSidebarOpen(true)} />
     </div>

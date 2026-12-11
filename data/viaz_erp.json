@@ -251,7 +251,18 @@
       "updated_at": "2026-12-11T07:00:29.441Z"
     }
   ],
-  "sessions": [],
+  "sessions": [
+    {
+      "id": "23e922b0-0125-4296-ab8c-110556fae445",
+      "user_id": "usr-owner",
+      "refresh_token_hash": "ac4d298f8c34609591f898fef4773d28f651dc2419202677149fcefcaa1bdd3c",
+      "device_info": "web",
+      "ip_address": "127.0.0.1",
+      "expires_at": "2026-12-18T07:04:40.485Z",
+      "revoked_at": null,
+      "created_at": "2026-12-11T07:04:40.485Z"
+    }
+  ],
   "password_reset_tokens": [],
   "dealers": [
     {
@@ -1055,6 +1066,19 @@
       "ip_address": "127.0.0.1",
       "correlation_id": "673cfee7-daf8-4cdc-9a74-9c5d9689fab7",
       "created_at": "2026-12-11T07:00:29.441Z"
+    },
+    {
+      "id": "43abc294-7daf-4a26-b2f7-1743021bf56f",
+      "actor_id": "usr-owner",
+      "action": "AUTH_LOGIN",
+      "entity_type": "sessions",
+      "entity_id": "23e922b0-0125-4296-ab8c-110556fae445",
+      "old_values_json": null,
+      "new_values_json": null,
+      "ip_address": "127.0.0.1",
+      "user_agent": null,
+      "correlation_id": "b642bbf1-a1fb-4174-bf30-a734645a9335",
+      "created_at": "2026-12-11T07:04:40.486Z"
     }
   ]
 }
