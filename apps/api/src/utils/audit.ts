@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 
 export interface AuditInput {
   actorId: string | null;
@@ -13,27 +13,25 @@ export interface AuditInput {
   correlationId?: string | null;
 }
 
-export function writeAuditLog(db: DatabaseSync, input: AuditInput): void {
-  db.prepare(
-    `INSERT INTO audit_logs (id, actor_id, action, entity_type, entity_id, old_values_json, new_values_json, ip_address, user_agent, correlation_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    uuidv4(),
-    input.actorId,
-    input.action,
-    input.entityType,
-    input.entityId ?? null,
-    input.oldValues !== undefined ? JSON.stringify(input.oldValues) : null,
-    input.newValues !== undefined ? JSON.stringify(input.newValues) : null,
-    input.ipAddress ?? null,
-    input.userAgent ?? null,
-    input.correlationId ?? null,
-    new Date().toISOString(),
-  );
+export function writeAuditLog(store: JsonStore, input: AuditInput): void {
+  store.data.audit_logs.push({
+    id: uuidv4(),
+    actor_id: input.actorId,
+    action: input.action,
+    entity_type: input.entityType,
+    entity_id: input.entityId ?? null,
+    old_values_json: input.oldValues !== undefined ? JSON.stringify(input.oldValues) : null,
+    new_values_json: input.newValues !== undefined ? JSON.stringify(input.newValues) : null,
+    ip_address: input.ipAddress ?? null,
+    user_agent: input.userAgent ?? null,
+    correlation_id: input.correlationId ?? null,
+    created_at: new Date().toISOString(),
+  });
+  store.save();
 }
 
 export function createNotification(
-  db: DatabaseSync,
+  store: JsonStore,
   userId: string,
   eventType: string,
   title: string,
@@ -41,18 +39,21 @@ export function createNotification(
   entityType?: string,
   entityId?: string,
 ): void {
-  db.prepare(
-    `INSERT INTO notifications (id, user_id, event_type, title, body, entity_type, entity_id, is_read, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-  ).run(uuidv4(), userId, eventType, title, body, entityType ?? null, entityId ?? null, new Date().toISOString());
+  store.data.notifications.push({
+    id: uuidv4(),
+    user_id: userId,
+    event_type: eventType,
+    title,
+    body,
+    entity_type: entityType ?? null,
+    entity_id: entityId ?? null,
+    is_read: 0,
+    created_at: new Date().toISOString(),
+  });
+  store.save();
 }
 
-export function getSetting<T = string>(db: DatabaseSync, key: string, fallback: T): T {
-  const row = db.prepare(`SELECT value_json FROM settings WHERE key = ?`).get(key) as { value_json: string } | undefined;
-  if (!row) return fallback;
-  try {
-    return JSON.parse(row.value_json) as T;
-  } catch {
-    return fallback;
-  }
+export function getSetting<T = string>(store: JsonStore, key: string, fallback: T): T {
+  const val = store.data.settings[key];
+  return val !== undefined ? (val as T) : fallback;
 }

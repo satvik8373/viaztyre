@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -27,59 +27,49 @@ const dealerSchema = z.object({
   notes: z.string().optional().nullable(),
 });
 
-export function createDealersRouter(db: DatabaseSync): Router {
+export function createDealersRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res) => {
-    const search = (req.query.search as string) || '';
+    const search = ((req.query.search as string) || '').toLowerCase();
     const territoryId = (req.query.territoryId as string) || '';
     const status = (req.query.status as string) || '';
     const dealerType = (req.query.type as string) || '';
 
-    let sql = `
-      SELECT d.*, t.name AS territory_name, u.full_name AS assigned_staff_name
-      FROM dealers d
-      LEFT JOIN territories t ON d.territory_id = t.id
-      LEFT JOIN users u ON d.assigned_staff_id = u.id
-      WHERE 1=1
-    `;
-    const params: string[] = [];
-
+    let rows = store.data.dealers.slice();
     if (req.user!.role === 'staff') {
-      sql += ` AND (d.assigned_staff_id = ? OR d.territory_id = ?)`;
-      params.push(req.user!.id, req.user!.territory_id ?? '');
+      rows = rows.filter((d) => d.assigned_staff_id === req.user!.id || d.territory_id === req.user!.territory_id);
     }
-
     if (search) {
-      sql += ` AND (lower(d.business_name) LIKE lower(?) OR lower(d.dealer_code) LIKE lower(?) OR lower(d.city) LIKE lower(?) OR d.phone LIKE ?)`;
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+      rows = rows.filter(
+        (d) =>
+          d.business_name.toLowerCase().includes(search) ||
+          d.dealer_code.toLowerCase().includes(search) ||
+          d.city.toLowerCase().includes(search) ||
+          d.phone.includes(search),
+      );
     }
-    if (territoryId) {
-      sql += ` AND d.territory_id = ?`;
-      params.push(territoryId);
-    }
-    if (status) {
-      sql += ` AND d.status = ?`;
-      params.push(status);
-    }
-    if (dealerType) {
-      sql += ` AND d.dealer_type = ?`;
-      params.push(dealerType);
-    }
+    if (territoryId) rows = rows.filter((d) => d.territory_id === territoryId);
+    if (status) rows = rows.filter((d) => d.status === status);
+    if (dealerType) rows = rows.filter((d) => d.dealer_type === dealerType);
 
-    sql += ` ORDER BY d.created_at DESC`;
-    const rows = db.prepare(sql).all(...params);
-    res.json({ data: rows });
+    rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json({
+      data: rows.map((d) => ({
+        ...d,
+        territory_name: store.data.territories.find((t) => t.id === d.territory_id)?.name ?? null,
+        assigned_staff_name: store.data.users.find((u) => u.id === d.assigned_staff_id)?.full_name ?? null,
+      })),
+    });
   });
 
   router.post('/', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const body = dealerSchema.parse(req.body);
-      const duplicate = db
-        .prepare(`SELECT id, business_name, dealer_code FROM dealers WHERE phone = ? OR (gstin IS NOT NULL AND gstin != '' AND gstin = ?)`)
-        .get(body.phone, body.gstin ?? '') as { id: string; business_name: string; dealer_code: string } | undefined;
-
+      const duplicate = store.data.dealers.find(
+        (d) => d.phone === body.phone || (body.gstin && d.gstin && d.gstin === body.gstin),
+      );
       if (duplicate && !req.body.allowDuplicate) {
         throw new ApiError(409, 'DUPLICATE_DEALER', `Potential duplicate dealer found: ${duplicate.business_name} (${duplicate.dealer_code})`, duplicate);
       }
@@ -90,35 +80,27 @@ export function createDealersRouter(db: DatabaseSync): Router {
       const status = body.status ?? (isProspect ? 'prospect' : 'active');
       const code = body.dealer_code || `DLR-${Date.now().toString().slice(-6)}`;
 
-      db.prepare(
-        `INSERT INTO dealers (id, dealer_code, business_name, dealer_type, contact_name, phone, email, gstin, address_line, city, state, pincode, latitude, longitude, territory_id, assigned_staff_id, created_by, status, manual_balance, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
+      const created = {
         id,
-        code,
-        body.business_name,
-        body.dealer_type,
-        body.contact_name,
-        body.phone,
-        body.email || null,
-        body.gstin || null,
-        body.address_line,
-        body.city,
-        body.state,
-        body.pincode || null,
-        body.latitude ?? null,
-        body.longitude ?? null,
-        body.territory_id ?? req.user!.territory_id ?? null,
-        body.assigned_staff_id ?? (req.user!.role === 'staff' ? req.user!.id : null),
-        req.user!.id,
+        dealer_code: code,
+        ...body,
+        email: body.email || null,
+        gstin: body.gstin || null,
+        pincode: body.pincode || null,
+        latitude: body.latitude ?? null,
+        longitude: body.longitude ?? null,
+        territory_id: body.territory_id ?? req.user!.territory_id ?? null,
+        assigned_staff_id: body.assigned_staff_id ?? (req.user!.role === 'staff' ? req.user!.id : null),
+        created_by: req.user!.id,
         status,
-        body.manual_balance,
-        body.notes ?? null,
-        now,
-        now,
-      );
+        notes: body.notes ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.dealers.push(created);
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'DEALER_CREATED',
         entityType: 'dealers',
@@ -128,28 +110,31 @@ export function createDealersRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      const created = db.prepare(`SELECT * FROM dealers WHERE id = ?`).get(id);
       res.status(201).json({ data: created });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/export', requireAuth, (req: AuthedRequest, res) => {
-    const rows = db
-      .prepare(
-        `SELECT d.dealer_code, d.business_name, d.dealer_type, d.contact_name, d.phone, d.gstin, d.city, d.state, t.name AS territory, u.full_name AS assigned_staff, d.status, d.manual_balance
-         FROM dealers d
-         LEFT JOIN territories t ON d.territory_id = t.id
-         LEFT JOIN users u ON d.assigned_staff_id = u.id
-         ORDER BY d.business_name ASC`,
-      )
-      .all() as Array<Record<string, unknown>>;
-
+  router.get('/export', requireAuth, (_req, res) => {
+    const rows = store.data.dealers.map((d) => ({
+      dealer_code: d.dealer_code,
+      business_name: d.business_name,
+      dealer_type: d.dealer_type,
+      contact_name: d.contact_name,
+      phone: d.phone,
+      gstin: d.gstin,
+      city: d.city,
+      state: d.state,
+      territory: store.data.territories.find((t) => t.id === d.territory_id)?.name ?? '',
+      assigned_staff: store.data.users.find((u) => u.id === d.assigned_staff_id)?.full_name ?? '',
+      status: d.status,
+      manual_balance: d.manual_balance,
+    }));
     const headers = ['dealer_code', 'business_name', 'dealer_type', 'contact_name', 'phone', 'gstin', 'city', 'state', 'territory', 'assigned_staff', 'status', 'manual_balance'];
     const csv = [
       headers.join(','),
-      ...rows.map((r) => headers.map((h) => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(',')),
+      ...rows.map((r: any) => headers.map((h) => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(',')),
     ].join('\n');
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -166,41 +151,35 @@ export function createDealersRouter(db: DatabaseSync): Router {
 
       rows.forEach((row, idx) => {
         try {
-          const id = uuidv4();
           const code = row.dealer_code || `DLR-IMP-${Date.now().toString().slice(-5)}-${idx + 1}`;
-          db.prepare(
-            `INSERT INTO dealers (id, dealer_code, business_name, dealer_type, contact_name, phone, gstin, address_line, city, state, territory_id, assigned_staff_id, created_by, status, manual_balance, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ).run(
-            id,
-            code,
-            row.business_name,
-            row.dealer_type,
-            row.contact_name,
-            row.phone,
-            row.gstin ?? null,
-            row.address_line,
-            row.city,
-            row.state,
-            row.territory_id ?? null,
-            row.assigned_staff_id ?? null,
-            req.user!.id,
-            row.status ?? 'active',
-            row.manual_balance ?? 0,
-            now,
-            now,
-          );
+          store.data.dealers.push({
+            id: uuidv4(),
+            dealer_code: code,
+            ...row,
+            created_by: req.user!.id,
+            status: row.status ?? 'active',
+            manual_balance: row.manual_balance ?? 0,
+            created_at: now,
+            updated_at: now,
+          });
           successCount++;
         } catch (e) {
           errors.push({ row: idx + 1, message: e instanceof Error ? e.message : 'Insert failed' });
         }
       });
-
-      db.prepare(
-        `INSERT INTO import_jobs (id, job_type, filename, total_rows, success_rows, error_rows, errors_json, status, created_by, created_at)
-         VALUES (?, 'dealers_csv', ?, ?, ?, ?, ?, 'completed', ?, ?)`,
-      ).run(uuidv4(), req.body.filename || 'import.csv', rows.length, successCount, errors.length, JSON.stringify(errors), req.user!.id, now);
-
+      store.data.import_jobs.push({
+        id: uuidv4(),
+        job_type: 'dealers_csv',
+        filename: req.body.filename || 'import.csv',
+        total_rows: rows.length,
+        success_rows: successCount,
+        error_rows: errors.length,
+        errors_json: JSON.stringify(errors),
+        status: 'completed',
+        created_by: req.user!.id,
+        created_at: now,
+      });
+      store.save();
       res.json({ total: rows.length, success: successCount, errors });
     } catch (err) {
       next(err);
@@ -209,135 +188,82 @@ export function createDealersRouter(db: DatabaseSync): Router {
 
   router.get('/:id', requireAuth, (req: AuthedRequest, res, next) => {
     try {
-      const dealer = db
-        .prepare(
-          `SELECT d.*, t.name AS territory_name, u.full_name AS assigned_staff_name
-           FROM dealers d
-           LEFT JOIN territories t ON d.territory_id = t.id
-           LEFT JOIN users u ON d.assigned_staff_id = u.id
-           WHERE d.id = ?`,
-        )
-        .get(String(req.params.id)) as Record<string, unknown> | undefined;
-
+      const id = String(req.params.id);
+      const dealer = store.data.dealers.find((d) => d.id === id);
       if (!dealer) throw new ApiError(404, 'NOT_FOUND', 'Dealer not found');
       if (req.user!.role === 'staff' && dealer.assigned_staff_id !== req.user!.id && dealer.territory_id !== req.user!.territory_id) {
         throw new ApiError(403, 'FORBIDDEN', 'You are not authorized to view this dealer');
       }
-      res.json({ data: dealer });
+      res.json({
+        data: {
+          ...dealer,
+          territory_name: store.data.territories.find((t) => t.id === dealer.territory_id)?.name ?? null,
+          assigned_staff_name: store.data.users.find((u) => u.id === dealer.assigned_staff_id)?.full_name ?? null,
+        },
+      });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get('/:id/timeline', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const id = String(req.params.id);
-      const visits = db
-        .prepare(`SELECT v.*, u.full_name AS staff_name FROM dealer_visits v JOIN users u ON v.staff_id = u.id WHERE v.dealer_id = ? ORDER BY v.check_in_at DESC`)
-        .all(id);
-      const orders = db
-        .prepare(`SELECT o.*, u.full_name AS staff_name FROM sales_orders o JOIN users u ON o.staff_id = u.id WHERE o.dealer_id = ? ORDER BY o.created_at DESC`)
-        .all(id);
-      const collections = db
-        .prepare(`SELECT c.*, u.full_name AS staff_name FROM collections c JOIN users u ON c.staff_id = u.id WHERE c.dealer_id = ? ORDER BY c.created_at DESC`)
-        .all(id);
-      const followups = db
-        .prepare(`SELECT f.*, u.full_name AS staff_name FROM followups f JOIN users u ON f.staff_id = u.id WHERE f.dealer_id = ? ORDER BY f.due_at DESC`)
-        .all(id);
-
-      res.json({ data: { visits, orders, collections, followups } });
-    } catch (err) {
-      next(err);
-    }
+  router.get('/:id/timeline', requireAuth, (req: AuthedRequest, res) => {
+    const id = String(req.params.id);
+    const staffName = (sid: string) => store.data.users.find((u) => u.id === sid)?.full_name ?? '';
+    res.json({
+      data: {
+        visits: store.data.dealer_visits.filter((v) => v.dealer_id === id).map((v) => ({ ...v, staff_name: staffName(v.staff_id) })),
+        orders: store.data.sales_orders.filter((o) => o.dealer_id === id).map((o) => ({ ...o, staff_name: staffName(o.staff_id) })),
+        collections: store.data.collections.filter((c) => c.dealer_id === id).map((c) => ({ ...c, staff_name: staffName(c.staff_id) })),
+        followups: store.data.followups.filter((f) => f.dealer_id === id).map((f) => ({ ...f, staff_name: staffName(f.staff_id) })),
+      },
+    });
   });
 
   router.patch('/:id', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const existing = db.prepare(`SELECT * FROM dealers WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+      const existing = store.data.dealers.find((d) => d.id === id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Dealer not found');
-
       const body = dealerSchema.partial().parse(req.body);
-      const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE dealers SET
-          business_name = COALESCE(?, business_name),
-          dealer_type = COALESCE(?, dealer_type),
-          contact_name = COALESCE(?, contact_name),
-          phone = COALESCE(?, phone),
-          email = COALESCE(?, email),
-          gstin = COALESCE(?, gstin),
-          address_line = COALESCE(?, address_line),
-          city = COALESCE(?, city),
-          state = COALESCE(?, state),
-          pincode = COALESCE(?, pincode),
-          territory_id = COALESCE(?, territory_id),
-          assigned_staff_id = COALESCE(?, assigned_staff_id),
-          status = COALESCE(?, status),
-          manual_balance = COALESCE(?, manual_balance),
-          notes = COALESCE(?, notes),
-          updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        body.business_name ?? null,
-        body.dealer_type ?? null,
-        body.contact_name ?? null,
-        body.phone ?? null,
-        body.email ?? null,
-        body.gstin ?? null,
-        body.address_line ?? null,
-        body.city ?? null,
-        body.state ?? null,
-        body.pincode ?? null,
-        body.territory_id ?? null,
-        body.assigned_staff_id ?? null,
-        body.status ?? null,
-        body.manual_balance ?? null,
-        body.notes ?? null,
-        now,
-        id,
-      );
-
-      writeAuditLog(db, {
+      Object.assign(existing, body, { updated_at: new Date().toISOString() });
+      store.save();
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'DEALER_UPDATED',
         entityType: 'dealers',
         entityId: id,
-        oldValues: existing,
         newValues: body,
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
-
-      res.json({ data: db.prepare(`SELECT * FROM dealers WHERE id = ?`).get(id) });
+      res.json({ data: existing });
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/:id/approve', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res, next) => {
-    try {
-      const id = String(req.params.id);
+  router.post('/:id/approve', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res) => {
+    const id = String(req.params.id);
+    const d = store.data.dealers.find((x) => x.id === id);
+    if (d) {
       const now = new Date().toISOString();
-      db.prepare(`UPDATE dealers SET status = 'active', dealer_type = CASE WHEN dealer_type = 'prospect' THEN 'retailer' ELSE dealer_type END, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`).run(
-        req.user!.id,
-        now,
-        now,
-        id,
-      );
-      writeAuditLog(db, {
-        actorId: req.user!.id,
-        action: 'DEALER_PROSPECT_APPROVED',
-        entityType: 'dealers',
-        entityId: id,
-        newValues: { status: 'active' },
-        ipAddress: req.ip,
-        correlationId: req.correlationId,
-      });
-      res.json({ data: db.prepare(`SELECT * FROM dealers WHERE id = ?`).get(id) });
-    } catch (err) {
-      next(err);
+      d.status = 'active';
+      if (d.dealer_type === 'prospect') d.dealer_type = 'retailer';
+      d.approved_by = req.user!.id;
+      d.approved_at = now;
+      d.updated_at = now;
+      store.save();
     }
+    writeAuditLog(store, {
+      actorId: req.user!.id,
+      action: 'DEALER_PROSPECT_APPROVED',
+      entityType: 'dealers',
+      entityId: id,
+      newValues: { status: 'active' },
+      ipAddress: req.ip,
+      correlationId: req.correlationId,
+    });
+    res.json({ data: d });
   });
 
   return router;

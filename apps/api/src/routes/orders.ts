@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, resolveScopedStaffId, type AuthedRequest } from '../middleware/auth.js';
 import { createNotification, getSetting, writeAuditLog } from '../utils/audit.js';
@@ -25,9 +25,9 @@ const createOrderSchema = z.object({
   items: z.array(orderItemSchema).min(1),
 });
 
-export function createOrdersRouter(db: DatabaseSync): Router {
+export function createOrdersRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res, next) => {
     try {
@@ -35,29 +35,26 @@ export function createOrdersRouter(db: DatabaseSync): Router {
       const status = (req.query.status as string) || '';
       const dealerId = (req.query.dealerId as string) || '';
 
-      let sql = `
-        SELECT o.*, d.business_name AS dealer_name, d.dealer_code, u.full_name AS staff_name, t.name AS territory_name
-        FROM sales_orders o
-        JOIN dealers d ON o.dealer_id = d.id
-        JOIN users u ON o.staff_id = u.id
-        LEFT JOIN territories t ON d.territory_id = t.id
-        WHERE 1=1
-      `;
-      const params: string[] = [];
-      if (staffId) {
-        sql += ` AND o.staff_id = ?`;
-        params.push(staffId);
-      }
-      if (status) {
-        sql += ` AND o.status = ?`;
-        params.push(status);
-      }
-      if (dealerId) {
-        sql += ` AND o.dealer_id = ?`;
-        params.push(dealerId);
-      }
-      sql += ` ORDER BY o.created_at DESC LIMIT 200`;
-      res.json({ data: db.prepare(sql).all(...params) });
+      let rows = store.data.sales_orders.slice();
+      if (staffId) rows = rows.filter((o) => o.staff_id === staffId);
+      if (status) rows = rows.filter((o) => o.status === status);
+      if (dealerId) rows = rows.filter((o) => o.dealer_id === dealerId);
+      rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+      res.json({
+        data: rows.slice(0, 200).map((o) => {
+          const d = store.data.dealers.find((x) => x.id === o.dealer_id);
+          const u = store.data.users.find((x) => x.id === o.staff_id);
+          const t = d?.territory_id ? store.data.territories.find((x) => x.id === d.territory_id) : null;
+          return {
+            ...o,
+            dealer_name: d?.business_name ?? '',
+            dealer_code: d?.dealer_code ?? '',
+            staff_name: u?.full_name ?? '',
+            territory_name: t?.name ?? null,
+          };
+        }),
+      });
     } catch (err) {
       next(err);
     }
@@ -65,31 +62,37 @@ export function createOrdersRouter(db: DatabaseSync): Router {
 
   router.get('/:id', requireAuth, (req: AuthedRequest, res, next) => {
     try {
-      const order = db
-        .prepare(
-          `SELECT o.*, d.business_name AS dealer_name, d.gstin AS dealer_gstin, u.full_name AS staff_name
-           FROM sales_orders o
-           JOIN dealers d ON o.dealer_id = d.id
-           JOIN users u ON o.staff_id = u.id
-           WHERE o.id = ?`,
-        )
-        .get(String(req.params.id)) as Record<string, unknown> | undefined;
-
+      const id = String(req.params.id);
+      const order = store.data.sales_orders.find((o) => o.id === id);
       if (!order) throw new ApiError(404, 'NOT_FOUND', 'Order not found');
       if (req.user!.role === 'staff' && order.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot view another staff member order');
       }
 
-      const items = db
-        .prepare(
-          `SELECT oi.*, p.product_code, p.name AS product_name, p.tyre_size, p.unit
-           FROM sales_order_items oi
-           JOIN products p ON oi.product_id = p.id
-           WHERE oi.order_id = ?`,
-        )
-        .all(String(req.params.id));
+      const d = store.data.dealers.find((x) => x.id === order.dealer_id);
+      const u = store.data.users.find((x) => x.id === order.staff_id);
+      const items = store.data.sales_order_items
+        .filter((oi) => oi.order_id === id)
+        .map((oi) => {
+          const p = store.data.products.find((x) => x.id === oi.product_id);
+          return {
+            ...oi,
+            product_code: p?.product_code ?? '',
+            product_name: p?.name ?? '',
+            tyre_size: p?.tyre_size ?? '',
+            unit: p?.unit ?? '',
+          };
+        });
 
-      res.json({ data: { ...order, items } });
+      res.json({
+        data: {
+          ...order,
+          dealer_name: d?.business_name ?? '',
+          dealer_gstin: d?.gstin ?? null,
+          staff_name: u?.full_name ?? '',
+          items,
+        },
+      });
     } catch (err) {
       next(err);
     }
@@ -99,9 +102,7 @@ export function createOrdersRouter(db: DatabaseSync): Router {
     try {
       const idempotencyKey = (req.headers['idempotency-key'] as string) || (req.body.idempotency_key as string) || undefined;
       if (idempotencyKey) {
-        const existingIdem = db
-          .prepare(`SELECT response_status, response_body_json FROM idempotency_keys WHERE idempotency_key = ?`)
-          .get(idempotencyKey) as { response_status: number; response_body_json: string } | undefined;
+        const existingIdem = store.data.idempotency_keys.find((k) => k.idempotency_key === idempotencyKey);
         if (existingIdem) {
           res.status(existingIdem.response_status).json(JSON.parse(existingIdem.response_body_json));
           return;
@@ -109,22 +110,17 @@ export function createOrdersRouter(db: DatabaseSync): Router {
       }
 
       const body = createOrderSchema.parse(req.body);
-      const dealer = db.prepare(`SELECT id, status FROM dealers WHERE id = ?`).get(body.dealer_id) as
-        | { id: string; status: string }
-        | undefined;
+      const dealer = store.data.dealers.find((d) => d.id === body.dealer_id);
       if (!dealer || dealer.status !== 'active') {
         throw new ApiError(400, 'INVALID_DEALER', 'Order can only be placed for an active dealer');
       }
 
-      const productStmt = db.prepare(`SELECT id, base_rate, gst_rate, is_active FROM products WHERE id = ?`);
       let subtotal = 0;
       let discountTotal = 0;
       let taxTotal = 0;
 
       const computedLines = body.items.map((item) => {
-        const prod = productStmt.get(item.product_id) as
-          | { id: string; base_rate: number; gst_rate: number; is_active: number }
-          | undefined;
+        const prod = store.data.products.find((p) => p.id === item.product_id);
         if (!prod || !prod.is_active) {
           throw new ApiError(400, 'INACTIVE_PRODUCT', `Product ${item.product_id} is inactive or does not exist`);
         }
@@ -140,6 +136,7 @@ export function createOrdersRouter(db: DatabaseSync): Router {
         taxTotal += taxAmount;
 
         return {
+          id: uuidv4(),
           product_id: prod.id,
           quantity: item.quantity,
           unit_rate: rate,
@@ -151,7 +148,7 @@ export function createOrdersRouter(db: DatabaseSync): Router {
       });
 
       const grandTotal = Number((subtotal - discountTotal + taxTotal).toFixed(2));
-      const autoApproveThreshold = getSetting<number>(db, 'order_auto_approve_threshold', 0);
+      const autoApproveThreshold = getSetting<number>(store, 'order_auto_approve_threshold', 0);
       const status = !body.submit_immediately
         ? 'draft'
         : autoApproveThreshold > 0 && grandTotal <= autoApproveThreshold
@@ -163,88 +160,68 @@ export function createOrdersRouter(db: DatabaseSync): Router {
       const orderNumber = `ORD-${new Date().getFullYear()}-${String(Math.floor(1000 + Math.random() * 9000))}`;
       const orderDate = body.order_date || getIstDateString();
 
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        db.prepare(
-          `INSERT INTO sales_orders (id, order_number, dealer_id, staff_id, visit_id, order_date, subtotal, discount_total, tax_total, grand_total, reference_no, notes, status, idempotency_key, device_recorded_at, submitted_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          id,
-          orderNumber,
-          body.dealer_id,
-          req.user!.id,
-          body.visit_id ?? null,
-          orderDate,
-          subtotal,
-          discountTotal,
-          taxTotal,
-          grandTotal,
-          body.reference_no ?? null,
-          body.notes ?? null,
-          status,
-          idempotencyKey ?? null,
-          body.device_recorded_at ?? now,
-          body.submit_immediately ? now : null,
-          now,
-          now,
-        );
-
-        const insertLine = db.prepare(
-          `INSERT INTO sales_order_items (id, order_id, product_id, quantity, unit_rate, discount_amount, tax_rate, tax_amount, line_total)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const line of computedLines) {
-          insertLine.run(
-            uuidv4(),
-            id,
-            line.product_id,
-            line.quantity,
-            line.unit_rate,
-            line.discount_amount,
-            line.tax_rate,
-            line.tax_amount,
-            line.line_total,
-          );
-        }
-
-        const created = db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id);
-        const responsePayload = { data: { ...(created as object), items: computedLines } };
-
-        if (idempotencyKey) {
-          db.prepare(
-            `INSERT INTO idempotency_keys (idempotency_key, user_id, endpoint, response_status, response_body_json, created_at)
-             VALUES (?, ?, '/api/v1/orders', 201, ?, ?)`,
-          ).run(idempotencyKey, req.user!.id, JSON.stringify(responsePayload), now);
-        }
-
-        if (status === 'submitted' && req.user!.manager_id) {
-          createNotification(
-            db,
-            req.user!.manager_id,
-            'order_submitted',
-            `Order ${orderNumber} Submitted`,
-            `${req.user!.full_name} submitted order ${orderNumber} for Rs ${grandTotal.toLocaleString('en-IN')}.`,
-            'sales_orders',
-            id,
-          );
-        }
-
-        writeAuditLog(db, {
-          actorId: req.user!.id,
-          action: 'ORDER_CREATED',
-          entityType: 'sales_orders',
-          entityId: id,
-          newValues: { orderNumber, grandTotal, status },
-          ipAddress: req.ip,
-          correlationId: req.correlationId,
-        });
-
-        db.exec('COMMIT');
-        res.status(201).json(responsePayload);
-      } catch (txErr) {
-        db.exec('ROLLBACK');
-        throw txErr;
+      const created = {
+        id,
+        order_number: orderNumber,
+        dealer_id: body.dealer_id,
+        staff_id: req.user!.id,
+        visit_id: body.visit_id ?? null,
+        order_date: orderDate,
+        subtotal,
+        discount_total: discountTotal,
+        tax_total: taxTotal,
+        grand_total: grandTotal,
+        reference_no: body.reference_no ?? null,
+        notes: body.notes ?? null,
+        status,
+        idempotency_key: idempotencyKey ?? null,
+        device_recorded_at: body.device_recorded_at ?? now,
+        submitted_at: body.submit_immediately ? now : null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.sales_orders.push(created);
+      for (const line of computedLines) {
+        store.data.sales_order_items.push({ ...line, order_id: id });
       }
+
+      const responsePayload = { data: { ...created, items: computedLines } };
+
+      if (idempotencyKey) {
+        store.data.idempotency_keys.push({
+          idempotency_key: idempotencyKey,
+          user_id: req.user!.id,
+          endpoint: '/api/v1/orders',
+          response_status: 201,
+          response_body_json: JSON.stringify(responsePayload),
+          created_at: now,
+        });
+      }
+      store.save();
+
+      if (status === 'submitted' && req.user!.manager_id) {
+        createNotification(
+          store,
+          req.user!.manager_id,
+          'order_submitted',
+          `Order ${orderNumber} Submitted`,
+          `${req.user!.full_name} submitted order ${orderNumber} for Rs ${grandTotal.toLocaleString('en-IN')}.`,
+          'sales_orders',
+          id,
+        );
+      }
+
+      writeAuditLog(store, {
+        actorId: req.user!.id,
+        action: 'ORDER_CREATED',
+        entityType: 'sales_orders',
+        entityId: id,
+        newValues: { orderNumber, grandTotal, status },
+        ipAddress: req.ip,
+        correlationId: req.correlationId,
+      });
+
+      res.status(201).json(responsePayload);
     } catch (err) {
       next(err);
     }
@@ -253,35 +230,32 @@ export function createOrdersRouter(db: DatabaseSync): Router {
   router.post('/:id/approve', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const order = db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id) as
-        | { status: string; staff_id: string; order_number: string }
-        | undefined;
+      const order = store.data.sales_orders.find((o) => o.id === id);
       if (!order) throw new ApiError(404, 'NOT_FOUND', 'Order not found');
       if (order.status !== 'submitted') {
         throw new ApiError(409, 'INVALID_STATUS', 'Only submitted orders can be approved');
       }
 
       const now = new Date().toISOString();
-      db.prepare(`UPDATE sales_orders SET status = 'approved', reviewed_by = ?, reviewed_at = ?, updated_at = ? WHERE id = ?`).run(
-        req.user!.id,
-        now,
-        now,
-        id,
-      );
+      order.status = 'approved';
+      order.reviewed_by = req.user!.id;
+      order.reviewed_at = now;
+      order.updated_at = now;
+      store.save();
 
-      createNotification(db, order.staff_id, 'order_approved', `Order ${order.order_number} Approved`, 'Your submitted order has been approved.', 'sales_orders', id);
-      writeAuditLog(db, {
+      createNotification(store, order.staff_id, 'order_approved', `Order ${order.order_number} Approved`, 'Your submitted order has been approved.', 'sales_orders', id);
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'ORDER_APPROVED',
         entityType: 'sales_orders',
         entityId: id,
-        oldValues: { status: order.status },
+        oldValues: { status: 'submitted' },
         newValues: { status: 'approved' },
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
 
-      res.json({ data: db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id) });
+      res.json({ data: order });
     } catch (err) {
       next(err);
     }
@@ -291,44 +265,33 @@ export function createOrdersRouter(db: DatabaseSync): Router {
     try {
       const id = String(req.params.id);
       const { reason } = z.object({ reason: z.string().min(3) }).parse(req.body);
-      const order = db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id) as
-        | { status: string; staff_id: string; order_number: string }
-        | undefined;
+      const order = store.data.sales_orders.find((o) => o.id === id);
       if (!order) throw new ApiError(404, 'NOT_FOUND', 'Order not found');
       if (order.status !== 'submitted') {
         throw new ApiError(409, 'INVALID_STATUS', 'Only submitted orders can be rejected');
       }
 
       const now = new Date().toISOString();
-      db.prepare(`UPDATE sales_orders SET status = 'rejected', reviewed_by = ?, reviewed_at = ?, review_reason = ?, updated_at = ? WHERE id = ?`).run(
-        req.user!.id,
-        now,
-        reason,
-        now,
-        id,
-      );
+      order.status = 'rejected';
+      order.reviewed_by = req.user!.id;
+      order.reviewed_at = now;
+      order.review_reason = reason;
+      order.updated_at = now;
+      store.save();
 
-      createNotification(
-        db,
-        order.staff_id,
-        'order_rejected',
-        `Order ${order.order_number} Rejected`,
-        `Reason: ${reason}`,
-        'sales_orders',
-        id,
-      );
-      writeAuditLog(db, {
+      createNotification(store, order.staff_id, 'order_rejected', `Order ${order.order_number} Rejected`, `Reason: ${reason}`, 'sales_orders', id);
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'ORDER_REJECTED',
         entityType: 'sales_orders',
         entityId: id,
-        oldValues: { status: order.status },
+        oldValues: { status: 'submitted' },
         newValues: { status: 'rejected', reason },
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
 
-      res.json({ data: db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id) });
+      res.json({ data: order });
     } catch (err) {
       next(err);
     }
@@ -338,15 +301,17 @@ export function createOrdersRouter(db: DatabaseSync): Router {
     try {
       const id = String(req.params.id);
       const { reason } = z.object({ reason: z.string().min(3) }).parse(req.body);
-      const now = new Date().toISOString();
-      db.prepare(`UPDATE sales_orders SET status = 'cancelled', cancelled_by = ?, cancelled_at = ?, cancel_reason = ?, updated_at = ? WHERE id = ?`).run(
-        req.user!.id,
-        now,
-        reason,
-        now,
-        id,
-      );
-      writeAuditLog(db, {
+      const order = store.data.sales_orders.find((o) => o.id === id);
+      if (order) {
+        const now = new Date().toISOString();
+        order.status = 'cancelled';
+        order.cancelled_by = req.user!.id;
+        order.cancelled_at = now;
+        order.cancel_reason = reason;
+        order.updated_at = now;
+        store.save();
+      }
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'ORDER_CANCELLED',
         entityType: 'sales_orders',
@@ -355,7 +320,7 @@ export function createOrdersRouter(db: DatabaseSync): Router {
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
-      res.json({ data: db.prepare(`SELECT * FROM sales_orders WHERE id = ?`).get(id) });
+      res.json({ data: order });
     } catch (err) {
       next(err);
     }

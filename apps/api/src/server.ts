@@ -1,16 +1,14 @@
 import 'dotenv/config';
-import { getDb, initSchema, initSqlEngine } from './db/connection.js';
-import { seedDatabase } from './db/seed.js';
+import { getStore } from './db/store.js';
+import { seedStore } from './db/seed.js';
 import { createApp } from './app.js';
 
 const PORT = Number(process.env.PORT || 4000);
 
-await initSqlEngine();
-const db = getDb();
-initSchema(db);
-seedDatabase(db);
+const store = getStore();
+seedStore(store);
 
-const app = createApp(db);
+const app = createApp(store);
 
 app.listen(PORT, () => {
   console.log(`Viaz Tyres Marketing ERP API running on http://localhost:${PORT}/api/v1`);

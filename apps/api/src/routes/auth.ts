@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, getAccessSecret, getRefreshSecret, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -27,35 +27,18 @@ function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function createAuthRouter(db: DatabaseSync): Router {
+export function createAuthRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.post('/login', (req, res, next) => {
     try {
       const { identifier, password, deviceInfo } = loginSchema.parse(req.body);
-      const user = db
-        .prepare(
-          `SELECT id, employee_code, full_name, email, phone, password_hash, role, permissions_json, territory_id, manager_id, is_active
-           FROM users WHERE lower(email) = lower(?) OR phone = ?`,
-        )
-        .get(identifier.trim(), identifier.trim()) as
-        | {
-            id: string;
-            employee_code: string;
-            full_name: string;
-            email: string;
-            phone: string;
-            password_hash: string;
-            role: string;
-            permissions_json: string;
-            territory_id: string | null;
-            manager_id: string | null;
-            is_active: number;
-          }
-        | undefined;
+      const idTrim = identifier.trim().toLowerCase();
+      const user = store.data.users.find(
+        (u) => u.email.toLowerCase() === idTrim || u.phone === identifier.trim(),
+      );
 
-      // Generic error so we never reveal whether email/phone exists
       if (!user || !bcrypt.compareSync(password, user.password_hash)) {
         throw new ApiError(401, 'INVALID_CREDENTIALS', 'Invalid email/phone or password');
       }
@@ -69,12 +52,19 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
       const sessionId = uuidv4();
       const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
-      db.prepare(
-        `INSERT INTO sessions (id, user_id, refresh_token_hash, device_info, ip_address, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(sessionId, user.id, hashToken(refreshToken), deviceInfo ?? 'web', req.ip ?? null, expiresAt, new Date().toISOString());
+      store.data.sessions.push({
+        id: sessionId,
+        user_id: user.id,
+        refresh_token_hash: hashToken(refreshToken),
+        device_info: deviceInfo ?? 'web',
+        ip_address: req.ip ?? null,
+        expires_at: expiresAt,
+        revoked_at: null,
+        created_at: new Date().toISOString(),
+      });
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: user.id,
         action: 'AUTH_LOGIN',
         entityType: 'sessions',
@@ -114,30 +104,30 @@ export function createAuthRouter(db: DatabaseSync): Router {
       }
 
       const tokenHash = hashToken(refreshToken);
-      const session = db
-        .prepare(`SELECT id, user_id, expires_at, revoked_at FROM sessions WHERE refresh_token_hash = ?`)
-        .get(tokenHash) as { id: string; user_id: string; expires_at: string; revoked_at: string | null } | undefined;
-
+      const session = store.data.sessions.find((s) => s.refresh_token_hash === tokenHash);
       if (!session || session.revoked_at || new Date(session.expires_at) < new Date()) {
         throw new ApiError(401, 'SESSION_REVOKED', 'Session expired or revoked');
       }
 
-      const user = db.prepare(`SELECT id, role, is_active FROM users WHERE id = ?`).get(decoded.sub) as
-        | { id: string; role: string; is_active: number }
-        | undefined;
+      const user = store.data.users.find((u) => u.id === decoded.sub);
       if (!user || !user.is_active) {
         throw new ApiError(401, 'ACCOUNT_INACTIVE', 'Account inactive');
       }
 
-      // Rotate refresh token
       const newAccessToken = jwt.sign({ sub: user.id, role: user.role }, getAccessSecret(), { expiresIn: '2h' });
       const newRefreshToken = jwt.sign({ sub: user.id, jti: uuidv4() }, getRefreshSecret(), { expiresIn: '7d' });
 
-      db.prepare(`UPDATE sessions SET revoked_at = ? WHERE id = ?`).run(new Date().toISOString(), session.id);
-      db.prepare(
-        `INSERT INTO sessions (id, user_id, refresh_token_hash, ip_address, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(uuidv4(), user.id, hashToken(newRefreshToken), req.ip ?? null, new Date(Date.now() + 7 * 86400000).toISOString(), new Date().toISOString());
+      session.revoked_at = new Date().toISOString();
+      store.data.sessions.push({
+        id: uuidv4(),
+        user_id: user.id,
+        refresh_token_hash: hashToken(newRefreshToken),
+        ip_address: req.ip ?? null,
+        expires_at: new Date(Date.now() + 7 * 86400000).toISOString(),
+        revoked_at: null,
+        created_at: new Date().toISOString(),
+      });
+      store.save();
 
       res.json({ accessToken: newAccessToken, refreshToken: newRefreshToken });
     } catch (err) {
@@ -147,19 +137,19 @@ export function createAuthRouter(db: DatabaseSync): Router {
 
   router.post('/logout', requireAuth, (req: AuthedRequest, res, next) => {
     try {
+      const now = new Date().toISOString();
       const refreshToken = req.body?.refreshToken as string | undefined;
       if (refreshToken) {
-        db.prepare(`UPDATE sessions SET revoked_at = ? WHERE refresh_token_hash = ?`).run(
-          new Date().toISOString(),
-          hashToken(refreshToken),
-        );
+        const h = hashToken(refreshToken);
+        const s = store.data.sessions.find((x) => x.refresh_token_hash === h);
+        if (s) s.revoked_at = now;
       } else {
-        db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(
-          new Date().toISOString(),
-          req.user!.id,
-        );
+        for (const s of store.data.sessions) {
+          if (s.user_id === req.user!.id && !s.revoked_at) s.revoked_at = now;
+        }
       }
-      writeAuditLog(db, {
+      store.save();
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'AUTH_LOGOUT',
         entityType: 'users',
@@ -176,18 +166,18 @@ export function createAuthRouter(db: DatabaseSync): Router {
   router.post('/forgot-password', (req, res, next) => {
     try {
       const { identifier } = forgotSchema.parse(req.body);
-      const user = db
-        .prepare(`SELECT id FROM users WHERE lower(email) = lower(?) OR phone = ?`)
-        .get(identifier.trim(), identifier.trim()) as { id: string } | undefined;
-
+      const idTrim = identifier.trim().toLowerCase();
+      const user = store.data.users.find((u) => u.email.toLowerCase() === idTrim || u.phone === identifier.trim());
       if (user) {
-        const rawToken = uuidv4();
-        db.prepare(
-          `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at)
-           VALUES (?, ?, ?, ?, ?)`,
-        ).run(uuidv4(), user.id, hashToken(rawToken), new Date(Date.now() + 3600000).toISOString(), new Date().toISOString());
+        store.data.password_reset_tokens.push({
+          id: uuidv4(),
+          user_id: user.id,
+          token_hash: hashToken(uuidv4()),
+          expires_at: new Date(Date.now() + 3600000).toISOString(),
+          created_at: new Date().toISOString(),
+        });
+        store.save();
       }
-      // Always return generic success message
       res.json({
         message: 'If an account matches that email or phone, password reset instructions have been queued.',
       });
@@ -197,20 +187,14 @@ export function createAuthRouter(db: DatabaseSync): Router {
   });
 
   router.get('/me', requireAuth, (req: AuthedRequest, res) => {
-    const profile = db
-      .prepare(
-        `SELECT u.id, u.employee_code, u.full_name, u.email, u.phone, u.role, u.permissions_json,
-                u.manager_id, m.full_name AS manager_name, u.territory_id, t.name AS territory_name,
-                u.work_window_start, u.work_window_end, u.is_active, u.privacy_notice_accepted_at
-         FROM users u
-         LEFT JOIN users m ON u.manager_id = m.id
-         LEFT JOIN territories t ON u.territory_id = t.id
-         WHERE u.id = ?`,
-      )
-      .get(req.user!.id) as Record<string, unknown>;
+    const u = store.data.users.find((x) => x.id === req.user!.id)!;
+    const mgr = u.manager_id ? store.data.users.find((x) => x.id === u.manager_id) : null;
+    const ter = u.territory_id ? store.data.territories.find((x) => x.id === u.territory_id) : null;
     res.json({
-      ...profile,
-      permissions: JSON.parse((profile.permissions_json as string) || '[]'),
+      ...u,
+      manager_name: mgr?.full_name ?? null,
+      territory_name: ter?.name ?? null,
+      permissions: JSON.parse(u.permissions_json || '[]'),
     });
   });
 

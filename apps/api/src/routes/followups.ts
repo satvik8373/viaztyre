@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, resolveScopedStaffId, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -15,33 +15,27 @@ const followupSchema = z.object({
   due_at: z.string(),
 });
 
-export function createFollowupsRouter(db: DatabaseSync): Router {
+export function createFollowupsRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const staffId = resolveScopedStaffId(req.user!, req.query.staffId as string | undefined);
       const status = (req.query.status as string) || '';
 
-      let sql = `
-        SELECT f.*, d.business_name AS dealer_name, d.city AS dealer_city, u.full_name AS staff_name
-        FROM followups f
-        JOIN dealers d ON f.dealer_id = d.id
-        JOIN users u ON f.staff_id = u.id
-        WHERE 1=1
-      `;
-      const params: string[] = [];
-      if (staffId) {
-        sql += ` AND f.staff_id = ?`;
-        params.push(staffId);
-      }
-      if (status) {
-        sql += ` AND f.status = ?`;
-        params.push(status);
-      }
-      sql += ` ORDER BY f.due_at ASC LIMIT 200`;
-      res.json({ data: db.prepare(sql).all(...params) });
+      let rows = store.data.followups.slice();
+      if (staffId) rows = rows.filter((f) => f.staff_id === staffId);
+      if (status) rows = rows.filter((f) => f.status === status);
+      rows.sort((a, b) => a.due_at.localeCompare(b.due_at));
+
+      res.json({
+        data: rows.slice(0, 200).map((f) => {
+          const d = store.data.dealers.find((x) => x.id === f.dealer_id);
+          const u = store.data.users.find((x) => x.id === f.staff_id);
+          return { ...f, dealer_name: d?.business_name ?? '', dealer_city: d?.city ?? '', staff_name: u?.full_name ?? '' };
+        }),
+      });
     } catch (err) {
       next(err);
     }
@@ -54,17 +48,32 @@ export function createFollowupsRouter(db: DatabaseSync): Router {
       const id = uuidv4();
       const now = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO followups (id, dealer_id, staff_id, visit_id, subject, notes, due_at, status, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-      ).run(id, body.dealer_id, targetStaffId, body.visit_id ?? null, body.subject, body.notes ?? null, body.due_at, req.user!.id, now, now);
+      const created = {
+        id,
+        dealer_id: body.dealer_id,
+        staff_id: targetStaffId,
+        visit_id: body.visit_id ?? null,
+        subject: body.subject,
+        notes: body.notes ?? null,
+        due_at: body.due_at,
+        status: 'open',
+        created_by: req.user!.id,
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.followups.push(created);
+      store.data.followup_history.push({
+        id: uuidv4(),
+        followup_id: id,
+        action: 'CREATED',
+        new_staff_id: targetStaffId,
+        new_due_at: body.due_at,
+        actor_id: req.user!.id,
+        created_at: now,
+      });
+      store.save();
 
-      db.prepare(
-        `INSERT INTO followup_history (id, followup_id, action, new_staff_id, new_due_at, actor_id, created_at)
-         VALUES (?, ?, 'CREATED', ?, ?, ?, ?)`,
-      ).run(uuidv4(), id, targetStaffId, body.due_at, req.user!.id, now);
-
-      res.status(201).json({ data: db.prepare(`SELECT * FROM followups WHERE id = ?`).get(id) });
+      res.status(201).json({ data: created });
     } catch (err) {
       next(err);
     }
@@ -73,7 +82,7 @@ export function createFollowupsRouter(db: DatabaseSync): Router {
   router.post('/:id/complete', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const existing = db.prepare(`SELECT * FROM followups WHERE id = ?`).get(id) as { staff_id: string } | undefined;
+      const existing = store.data.followups.find((f) => f.id === id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Follow-up not found');
       if (req.user!.role === 'staff' && existing.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot complete another staff member follow-up');
@@ -81,21 +90,21 @@ export function createFollowupsRouter(db: DatabaseSync): Router {
 
       const { outcome_notes } = z.object({ outcome_notes: z.string().optional() }).parse(req.body ?? {});
       const now = new Date().toISOString();
-      db.prepare(`UPDATE followups SET status = 'completed', completed_at = ?, outcome_notes = ?, updated_at = ? WHERE id = ?`).run(
-        now,
-        outcome_notes ?? null,
-        now,
-        id,
-      );
-      db.prepare(`INSERT INTO followup_history (id, followup_id, action, reason, actor_id, created_at) VALUES (?, ?, 'COMPLETED', ?, ?, ?)`).run(
-        uuidv4(),
-        id,
-        outcome_notes ?? null,
-        req.user!.id,
-        now,
-      );
+      existing.status = 'completed';
+      existing.completed_at = now;
+      existing.outcome_notes = outcome_notes ?? null;
+      existing.updated_at = now;
+      store.data.followup_history.push({
+        id: uuidv4(),
+        followup_id: id,
+        action: 'COMPLETED',
+        reason: outcome_notes ?? null,
+        actor_id: req.user!.id,
+        created_at: now,
+      });
+      store.save();
 
-      res.json({ data: db.prepare(`SELECT * FROM followups WHERE id = ?`).get(id) });
+      res.json({ data: existing });
     } catch (err) {
       next(err);
     }
@@ -104,41 +113,48 @@ export function createFollowupsRouter(db: DatabaseSync): Router {
   router.post('/:id/reassign', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const existing = db.prepare(`SELECT * FROM followups WHERE id = ?`).get(id) as
-        | { staff_id: string; due_at: string }
-        | undefined;
+      const existing = store.data.followups.find((f) => f.id === id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Follow-up not found');
 
       const body = z
-        .object({
-          staff_id: z.string().optional(),
-          due_at: z.string().optional(),
-          reason: z.string().min(2),
-        })
+        .object({ staff_id: z.string().optional(), due_at: z.string().optional(), reason: z.string().min(2) })
         .parse(req.body);
 
       const now = new Date().toISOString();
-      const newStaff = body.staff_id ?? existing.staff_id;
-      const newDue = body.due_at ?? existing.due_at;
+      const oldStaff = existing.staff_id;
+      const oldDue = existing.due_at;
+      const newStaff = body.staff_id ?? oldStaff;
+      const newDue = body.due_at ?? oldDue;
 
-      db.prepare(`UPDATE followups SET staff_id = ?, due_at = ?, updated_at = ? WHERE id = ?`).run(newStaff, newDue, now, id);
-      db.prepare(
-        `INSERT INTO followup_history (id, followup_id, action, old_staff_id, new_staff_id, old_due_at, new_due_at, reason, actor_id, created_at)
-         VALUES (?, ?, 'REASSIGNED', ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(uuidv4(), id, existing.staff_id, newStaff, existing.due_at, newDue, body.reason, req.user!.id, now);
+      existing.staff_id = newStaff;
+      existing.due_at = newDue;
+      existing.updated_at = now;
+      store.data.followup_history.push({
+        id: uuidv4(),
+        followup_id: id,
+        action: 'REASSIGNED',
+        old_staff_id: oldStaff,
+        new_staff_id: newStaff,
+        old_due_at: oldDue,
+        new_due_at: newDue,
+        reason: body.reason,
+        actor_id: req.user!.id,
+        created_at: now,
+      });
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'FOLLOWUP_REASSIGNED',
         entityType: 'followups',
         entityId: id,
-        oldValues: { staff_id: existing.staff_id, due_at: existing.due_at },
+        oldValues: { staff_id: oldStaff, due_at: oldDue },
         newValues: { staff_id: newStaff, due_at: newDue, reason: body.reason },
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
 
-      res.json({ data: db.prepare(`SELECT * FROM followups WHERE id = ?`).get(id) });
+      res.json({ data: existing });
     } catch (err) {
       next(err);
     }

@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from './error.js';
 
 export type UserRole = 'owner' | 'admin' | 'manager' | 'staff' | 'accounts';
@@ -29,7 +29,7 @@ export function getRefreshSecret(): string {
   return process.env.JWT_REFRESH_SECRET || 'dev_viaz_refresh_secret_change_in_prod_2026';
 }
 
-export function createAuthMiddleware(db: DatabaseSync) {
+export function createAuthMiddleware(store: JsonStore) {
   return (req: AuthedRequest, _res: Response, next: NextFunction): void => {
     const header = req.headers.authorization;
     if (!header || !header.startsWith('Bearer ')) {
@@ -38,24 +38,7 @@ export function createAuthMiddleware(db: DatabaseSync) {
     const token = header.slice(7);
     try {
       const decoded = jwt.verify(token, getAccessSecret()) as { sub: string };
-      const user = db
-        .prepare(
-          `SELECT id, employee_code, full_name, email, role, permissions_json, territory_id, manager_id, is_active
-           FROM users WHERE id = ?`,
-        )
-        .get(decoded.sub) as
-        | {
-            id: string;
-            employee_code: string;
-            full_name: string;
-            email: string;
-            role: UserRole;
-            permissions_json: string;
-            territory_id: string | null;
-            manager_id: string | null;
-            is_active: number;
-          }
-        | undefined;
+      const user = store.data.users.find((u) => u.id === decoded.sub);
 
       if (!user || !user.is_active) {
         return next(new ApiError(401, 'ACCOUNT_INACTIVE', 'Session invalid or account deactivated'));
@@ -90,10 +73,6 @@ export function requireRole(...roles: UserRole[]) {
   };
 }
 
-/**
- * Enforces staff isolation: if the caller is 'staff', they may only access records
- * belonging to their own user ID.
- */
 export function resolveScopedStaffId(user: AuthUser, requestedStaffId?: string): string | undefined {
   if (user.role === 'staff') {
     if (requestedStaffId && requestedStaffId !== user.id) {

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -14,21 +14,22 @@ const territorySchema = z.object({
   is_active: z.boolean().default(true),
 });
 
-export function createTerritoriesRouter(db: DatabaseSync): Router {
+export function createTerritoriesRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (_req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT t.*,
-          (SELECT COUNT(*) FROM users u WHERE u.territory_id = t.id AND u.is_active = 1) AS staff_count,
-          (SELECT COUNT(*) FROM dealers d WHERE d.territory_id = t.id AND d.status = 'active') AS dealer_count,
-          (SELECT COALESCE(SUM(o.grand_total), 0) FROM sales_orders o JOIN dealers d ON o.dealer_id = d.id WHERE d.territory_id = t.id AND o.status = 'approved') AS approved_sales
-         FROM territories t
-         ORDER BY t.name ASC`,
-      )
-      .all();
+    const rows = store.data.territories
+      .map((t) => {
+        const staff_count = store.data.users.filter((u) => u.territory_id === t.id && u.is_active === 1).length;
+        const dealerIds = new Set(store.data.dealers.filter((d) => d.territory_id === t.id).map((d) => d.id));
+        const dealer_count = store.data.dealers.filter((d) => d.territory_id === t.id && d.status === 'active').length;
+        const approved_sales = store.data.sales_orders
+          .filter((o) => dealerIds.has(o.dealer_id) && o.status === 'approved')
+          .reduce((sum, o) => sum + Number(o.grand_total || 0), 0);
+        return { ...t, staff_count, dealer_count, approved_sales };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
     res.json({ data: rows });
   });
 
@@ -37,12 +38,11 @@ export function createTerritoriesRouter(db: DatabaseSync): Router {
       const body = territorySchema.parse(req.body);
       const id = uuidv4();
       const now = new Date().toISOString();
-      db.prepare(
-        `INSERT INTO territories (id, code, name, city, state, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(id, body.code, body.name, body.city, body.state, body.is_active ? 1 : 0, now, now);
+      const created = { id, ...body, is_active: body.is_active ? 1 : 0, created_at: now, updated_at: now };
+      store.data.territories.push(created);
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'TERRITORY_CREATED',
         entityType: 'territories',
@@ -52,7 +52,6 @@ export function createTerritoriesRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      const created = db.prepare(`SELECT * FROM territories WHERE id = ?`).get(id);
       res.status(201).json({ data: created });
     } catch (err) {
       next(err);
@@ -62,52 +61,35 @@ export function createTerritoriesRouter(db: DatabaseSync): Router {
   router.patch('/:id', requireAuth, requireRole('owner', 'admin'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const existing = db.prepare(`SELECT * FROM territories WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+      const existing = store.data.territories.find((t) => t.id === id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Territory not found');
 
       const body = territorySchema.partial().parse(req.body);
       if (body.is_active === false) {
-        const activeAssignments = db
-          .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE territory_id = ? AND is_active = 1`)
-          .get(id) as { cnt: number };
-        if (activeAssignments.cnt > 0) {
+        const activeAssignments = store.data.users.filter((u) => u.territory_id === id && u.is_active === 1).length;
+        if (activeAssignments > 0) {
           throw new ApiError(409, 'ACTIVE_ASSIGNMENTS_EXIST', 'Reassign active staff before deactivating this territory');
         }
       }
 
-      const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE territories SET
-          code = COALESCE(?, code),
-          name = COALESCE(?, name),
-          city = COALESCE(?, city),
-          state = COALESCE(?, state),
-          is_active = COALESCE(?, is_active),
-          updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        body.code ?? null,
-        body.name ?? null,
-        body.city ?? null,
-        body.state ?? null,
-        body.is_active === undefined ? null : body.is_active ? 1 : 0,
-        now,
-        id,
-      );
+      Object.assign(existing, {
+        ...body,
+        is_active: body.is_active === undefined ? existing.is_active : body.is_active ? 1 : 0,
+        updated_at: new Date().toISOString(),
+      });
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'TERRITORY_UPDATED',
         entityType: 'territories',
         entityId: id,
-        oldValues: existing,
         newValues: body,
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
 
-      const updated = db.prepare(`SELECT * FROM territories WHERE id = ?`).get(id);
-      res.json({ data: updated });
+      res.json({ data: existing });
     } catch (err) {
       next(err);
     }

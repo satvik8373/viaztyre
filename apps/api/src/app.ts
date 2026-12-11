@@ -3,7 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
-import type { DatabaseSync } from './db/connection.js';
+import type { JsonStore } from './db/store.js';
 import { correlationMiddleware, errorHandler } from './middleware/error.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createStaffRouter } from './routes/staff.js';
@@ -20,7 +20,7 @@ import { createTargetsRouter } from './routes/targets.js';
 import { createReportsRouter } from './routes/reports.js';
 import { createAdminRouter } from './routes/admin.js';
 
-export function createApp(db: DatabaseSync): express.Express {
+export function createApp(store: JsonStore): express.Express {
   const app = express();
 
   app.use(helmet());
@@ -33,30 +33,30 @@ export function createApp(db: DatabaseSync): express.Express {
 
   const authLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 30,
+    max: 60,
     standardHeaders: true,
     legacyHeaders: false,
   });
 
   app.get('/api/v1/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'viaz-tyres-marketing-erp-api', timestamp: new Date().toISOString() });
+    res.json({ status: 'ok', service: 'viaz-tyres-marketing-erp-api', storage: 'local-json', timestamp: new Date().toISOString() });
   });
 
-  app.use('/api/v1/auth', authLimiter, createAuthRouter(db));
-  app.use('/api/v1/staff', createStaffRouter(db));
-  app.use('/api/v1/territories', createTerritoriesRouter(db));
-  app.use('/api/v1/dealers', createDealersRouter(db));
-  app.use('/api/v1/products', createProductsRouter(db));
-  app.use('/api/v1/attendance', createAttendanceRouter(db));
-  app.use('/api/v1/locations', createLocationsRouter(db));
-  app.use('/api/v1/tour-plans', createToursRouter(db));
-  app.use('/api/v1/visits', createVisitsRouter(db));
-  app.use('/api/v1/orders', createOrdersRouter(db));
-  app.use('/api/v1/collections', createCollectionsRouter(db));
-  app.use('/api/v1/followups', createFollowupsRouter(db));
-  app.use('/api/v1/targets', createTargetsRouter(db));
-  app.use('/api/v1/reports', createReportsRouter(db));
-  app.use('/api/v1', createAdminRouter(db));
+  app.use('/api/v1/auth', authLimiter, createAuthRouter(store));
+  app.use('/api/v1/staff', createStaffRouter(store));
+  app.use('/api/v1/territories', createTerritoriesRouter(store));
+  app.use('/api/v1/dealers', createDealersRouter(store));
+  app.use('/api/v1/products', createProductsRouter(store));
+  app.use('/api/v1/attendance', createAttendanceRouter(store));
+  app.use('/api/v1/locations', createLocationsRouter(store));
+  app.use('/api/v1/tour-plans', createToursRouter(store));
+  app.use('/api/v1/visits', createVisitsRouter(store));
+  app.use('/api/v1/orders', createOrdersRouter(store));
+  app.use('/api/v1/collections', createCollectionsRouter(store));
+  app.use('/api/v1/followups', createFollowupsRouter(store));
+  app.use('/api/v1/targets', createTargetsRouter(store));
+  app.use('/api/v1/reports', createReportsRouter(store));
+  app.use('/api/v1', createAdminRouter(store));
 
   app.use(errorHandler);
   return app;

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, resolveScopedStaffId, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -24,9 +24,9 @@ const visitSubmitSchema = z.object({
   next_followup_at: z.string().optional().nullable(),
 });
 
-export function createVisitsRouter(db: DatabaseSync): Router {
+export function createVisitsRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res, next) => {
     try {
@@ -34,28 +34,19 @@ export function createVisitsRouter(db: DatabaseSync): Router {
       const dealerId = (req.query.dealerId as string) || '';
       const status = (req.query.status as string) || '';
 
-      let sql = `
-        SELECT v.*, d.business_name AS dealer_name, d.city AS dealer_city, u.full_name AS staff_name
-        FROM dealer_visits v
-        JOIN dealers d ON v.dealer_id = d.id
-        JOIN users u ON v.staff_id = u.id
-        WHERE 1=1
-      `;
-      const params: string[] = [];
-      if (staffId) {
-        sql += ` AND v.staff_id = ?`;
-        params.push(staffId);
-      }
-      if (dealerId) {
-        sql += ` AND v.dealer_id = ?`;
-        params.push(dealerId);
-      }
-      if (status) {
-        sql += ` AND v.status = ?`;
-        params.push(status);
-      }
-      sql += ` ORDER BY v.check_in_at DESC LIMIT 200`;
-      res.json({ data: db.prepare(sql).all(...params) });
+      let rows = store.data.dealer_visits.slice();
+      if (staffId) rows = rows.filter((v) => v.staff_id === staffId);
+      if (dealerId) rows = rows.filter((v) => v.dealer_id === dealerId);
+      if (status) rows = rows.filter((v) => v.status === status);
+      rows.sort((a, b) => b.check_in_at.localeCompare(a.check_in_at));
+
+      res.json({
+        data: rows.slice(0, 200).map((v) => {
+          const d = store.data.dealers.find((x) => x.id === v.dealer_id);
+          const u = store.data.users.find((x) => x.id === v.staff_id);
+          return { ...v, dealer_name: d?.business_name ?? '', dealer_city: d?.city ?? '', staff_name: u?.full_name ?? '' };
+        }),
+      });
     } catch (err) {
       next(err);
     }
@@ -67,36 +58,38 @@ export function createVisitsRouter(db: DatabaseSync): Router {
       if (!body.is_planned && !body.unplanned_reason) {
         throw new ApiError(400, 'UNPLANNED_REASON_REQUIRED', 'Unplanned visits require a reason');
       }
-
-      const activeVisit = db
-        .prepare(`SELECT id FROM dealer_visits WHERE staff_id = ? AND status = 'in_progress'`)
-        .get(req.user!.id);
+      const activeVisit = store.data.dealer_visits.find(
+        (v) => v.staff_id === req.user!.id && v.status === 'in_progress',
+      );
       if (activeVisit) {
         throw new ApiError(409, 'ACTIVE_VISIT_EXISTS', 'Please submit or check out of your current dealer visit first');
       }
 
       const id = uuidv4();
       const now = new Date().toISOString();
-      db.prepare(
-        `INSERT INTO dealer_visits (id, staff_id, dealer_id, tour_plan_item_id, is_planned, unplanned_reason, check_in_at, check_in_lat, check_in_lng, check_in_accuracy_m, purpose, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress', ?, ?)`,
-      ).run(
+      const created = {
         id,
-        req.user!.id,
-        body.dealer_id,
-        body.tour_plan_item_id ?? null,
-        body.is_planned ? 1 : 0,
-        body.unplanned_reason ?? null,
-        now,
-        body.latitude ?? null,
-        body.longitude ?? null,
-        body.accuracy_m ?? null,
-        body.purpose,
-        now,
-        now,
-      );
+        staff_id: req.user!.id,
+        dealer_id: body.dealer_id,
+        tour_plan_item_id: body.tour_plan_item_id ?? null,
+        is_planned: body.is_planned ? 1 : 0,
+        unplanned_reason: body.unplanned_reason ?? null,
+        check_in_at: now,
+        check_in_lat: body.latitude ?? null,
+        check_in_lng: body.longitude ?? null,
+        check_in_accuracy_m: body.accuracy_m ?? null,
+        check_out_at: null,
+        purpose: body.purpose,
+        outcome: null,
+        notes: null,
+        status: 'in_progress',
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.dealer_visits.push(created);
+      store.save();
 
-      res.status(201).json({ data: db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) });
+      res.status(201).json({ data: created });
     } catch (err) {
       next(err);
     }
@@ -105,15 +98,16 @@ export function createVisitsRouter(db: DatabaseSync): Router {
   router.post('/:id/check-out', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const visit = db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) as { staff_id: string } | undefined;
+      const visit = store.data.dealer_visits.find((v) => v.id === id);
       if (!visit) throw new ApiError(404, 'NOT_FOUND', 'Visit not found');
       if (req.user!.role === 'staff' && visit.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot modify another staff visit');
       }
-
       const now = new Date().toISOString();
-      db.prepare(`UPDATE dealer_visits SET check_out_at = ?, updated_at = ? WHERE id = ?`).run(now, now, id);
-      res.json({ data: db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) });
+      visit.check_out_at = now;
+      visit.updated_at = now;
+      store.save();
+      res.json({ data: visit });
     } catch (err) {
       next(err);
     }
@@ -122,9 +116,7 @@ export function createVisitsRouter(db: DatabaseSync): Router {
   router.post('/:id/submit', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const visit = db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) as
-        | { staff_id: string; dealer_id: string; status: string; tour_plan_item_id: string | null }
-        | undefined;
+      const visit = store.data.dealer_visits.find((v) => v.id === id);
       if (!visit) throw new ApiError(404, 'NOT_FOUND', 'Visit not found');
       if (req.user!.role === 'staff' && visit.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot submit another staff visit');
@@ -136,37 +128,43 @@ export function createVisitsRouter(db: DatabaseSync): Router {
       const body = visitSubmitSchema.parse(req.body);
       const now = new Date().toISOString();
 
-      db.prepare(
-        `UPDATE dealer_visits SET
-          outcome = ?, notes = ?, attachment_url = ?, next_followup_at = ?,
-          check_out_at = COALESCE(check_out_at, ?),
-          status = 'submitted', submitted_at = ?, updated_at = ?
-         WHERE id = ?`,
-      ).run(body.outcome, body.notes ?? null, body.attachment_url ?? null, body.next_followup_at ?? null, now, now, now, id);
+      Object.assign(visit, {
+        outcome: body.outcome,
+        notes: body.notes ?? null,
+        attachment_url: body.attachment_url ?? null,
+        next_followup_at: body.next_followup_at ?? null,
+        check_out_at: visit.check_out_at || now,
+        status: 'submitted',
+        submitted_at: now,
+        updated_at: now,
+      });
 
       if (visit.tour_plan_item_id) {
-        db.prepare(`UPDATE tour_plan_items SET status = 'visited', updated_at = ? WHERE id = ?`).run(now, visit.tour_plan_item_id);
+        const tpi = store.data.tour_plan_items.find((x) => x.id === visit.tour_plan_item_id);
+        if (tpi) {
+          tpi.status = 'visited';
+          tpi.updated_at = now;
+        }
       }
 
       if (body.next_followup_at) {
-        db.prepare(
-          `INSERT INTO followups (id, dealer_id, staff_id, visit_id, subject, notes, due_at, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-        ).run(
-          uuidv4(),
-          visit.dealer_id,
-          visit.staff_id,
-          id,
-          `Follow-up from visit (${body.outcome})`,
-          body.notes ?? null,
-          body.next_followup_at,
-          req.user!.id,
-          now,
-          now,
-        );
+        store.data.followups.push({
+          id: uuidv4(),
+          dealer_id: visit.dealer_id,
+          staff_id: visit.staff_id,
+          visit_id: id,
+          subject: `Follow-up from visit (${body.outcome})`,
+          notes: body.notes ?? null,
+          due_at: body.next_followup_at,
+          status: 'open',
+          created_by: req.user!.id,
+          created_at: now,
+          updated_at: now,
+        });
       }
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'VISIT_SUBMITTED',
         entityType: 'dealer_visits',
@@ -176,7 +174,7 @@ export function createVisitsRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      res.json({ data: db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) });
+      res.json({ data: visit });
     } catch (err) {
       next(err);
     }
@@ -188,13 +186,17 @@ export function createVisitsRouter(db: DatabaseSync): Router {
       const { status, reason } = z
         .object({ status: z.enum(['approved', 'rejected', 'corrected']), reason: z.string().min(2) })
         .parse(req.body);
-      const now = new Date().toISOString();
-
-      db.prepare(
-        `UPDATE dealer_visits SET status = ?, reviewed_by = ?, reviewed_at = ?, review_reason = ?, updated_at = ? WHERE id = ?`,
-      ).run(status, req.user!.id, now, reason, now, id);
-
-      writeAuditLog(db, {
+      const visit = store.data.dealer_visits.find((v) => v.id === id);
+      if (visit) {
+        const now = new Date().toISOString();
+        visit.status = status;
+        visit.reviewed_by = req.user!.id;
+        visit.reviewed_at = now;
+        visit.review_reason = reason;
+        visit.updated_at = now;
+        store.save();
+      }
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: `VISIT_${status.toUpperCase()}`,
         entityType: 'dealer_visits',
@@ -203,8 +205,7 @@ export function createVisitsRouter(db: DatabaseSync): Router {
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
-
-      res.json({ data: db.prepare(`SELECT * FROM dealer_visits WHERE id = ?`).get(id) });
+      res.json({ data: visit });
     } catch (err) {
       next(err);
     }

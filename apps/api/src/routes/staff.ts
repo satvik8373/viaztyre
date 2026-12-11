@@ -2,7 +2,7 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, type AuthedRequest } from '../middleware/auth.js';
 import { writeAuditLog } from '../utils/audit.js';
@@ -23,59 +23,42 @@ const createStaffSchema = z.object({
 
 const updateStaffSchema = createStaffSchema.partial().omit({ password: true });
 
-export function createStaffRouter(db: DatabaseSync): Router {
+export function createStaffRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res) => {
-    const search = (req.query.search as string) || '';
+    const search = ((req.query.search as string) || '').toLowerCase();
     const role = (req.query.role as string) || '';
     const territoryId = (req.query.territoryId as string) || '';
     const active = req.query.active as string | undefined;
 
-    let sql = `
-      SELECT u.id, u.employee_code, u.full_name, u.email, u.phone, u.role, u.permissions_json,
-             u.manager_id, m.full_name AS manager_name, u.territory_id, t.name AS territory_name,
-             u.is_active, u.work_window_start, u.work_window_end, u.created_at
-      FROM users u
-      LEFT JOIN users m ON u.manager_id = m.id
-      LEFT JOIN territories t ON u.territory_id = t.id
-      WHERE 1=1
-    `;
-    const params: (string | number)[] = [];
-
+    let rows = store.data.users.slice();
     if (req.user!.role === 'staff') {
-      sql += ` AND u.id = ?`;
-      params.push(req.user!.id);
+      rows = rows.filter((u) => u.id === req.user!.id);
     } else if (req.user!.role === 'manager') {
-      sql += ` AND (u.manager_id = ? OR u.id = ?)`;
-      params.push(req.user!.id, req.user!.id);
+      rows = rows.filter((u) => u.manager_id === req.user!.id || u.id === req.user!.id);
     }
-
     if (search) {
-      sql += ` AND (lower(u.full_name) LIKE lower(?) OR lower(u.employee_code) LIKE lower(?) OR u.phone LIKE ?)`;
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      rows = rows.filter(
+        (u) =>
+          u.full_name.toLowerCase().includes(search) ||
+          u.employee_code.toLowerCase().includes(search) ||
+          u.phone.includes(search),
+      );
     }
-    if (role) {
-      sql += ` AND u.role = ?`;
-      params.push(role);
-    }
-    if (territoryId) {
-      sql += ` AND u.territory_id = ?`;
-      params.push(territoryId);
-    }
-    if (active === 'true' || active === '1') {
-      sql += ` AND u.is_active = 1`;
-    } else if (active === 'false' || active === '0') {
-      sql += ` AND u.is_active = 0`;
-    }
+    if (role) rows = rows.filter((u) => u.role === role);
+    if (territoryId) rows = rows.filter((u) => u.territory_id === territoryId);
+    if (active === 'true' || active === '1') rows = rows.filter((u) => u.is_active === 1);
+    else if (active === 'false' || active === '0') rows = rows.filter((u) => u.is_active === 0);
 
-    sql += ` ORDER BY u.created_at DESC`;
-    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
     res.json({
-      data: rows.map((r) => ({
-        ...r,
-        permissions: JSON.parse((r.permissions_json as string) || '[]'),
+      data: rows.map((u) => ({
+        ...u,
+        manager_name: store.data.users.find((m) => m.id === u.manager_id)?.full_name ?? null,
+        territory_name: store.data.territories.find((t) => t.id === u.territory_id)?.name ?? null,
+        permissions: JSON.parse(u.permissions_json || '[]'),
       })),
     });
   });
@@ -88,29 +71,27 @@ export function createStaffRouter(db: DatabaseSync): Router {
       }
       const id = uuidv4();
       const now = new Date().toISOString();
-      const hash = bcrypt.hashSync(body.password, 10);
-
-      db.prepare(
-        `INSERT INTO users (id, employee_code, full_name, email, phone, password_hash, role, permissions_json, manager_id, territory_id, is_active, work_window_start, work_window_end, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
-      ).run(
+      const created = {
         id,
-        body.employee_code,
-        body.full_name,
-        body.email,
-        body.phone,
-        hash,
-        body.role,
-        JSON.stringify(body.permissions),
-        body.manager_id ?? null,
-        body.territory_id ?? null,
-        body.work_window_start,
-        body.work_window_end,
-        now,
-        now,
-      );
+        employee_code: body.employee_code,
+        full_name: body.full_name,
+        email: body.email,
+        phone: body.phone,
+        password_hash: bcrypt.hashSync(body.password, 10),
+        role: body.role,
+        permissions_json: JSON.stringify(body.permissions),
+        manager_id: body.manager_id ?? null,
+        territory_id: body.territory_id ?? null,
+        is_active: 1,
+        work_window_start: body.work_window_start,
+        work_window_end: body.work_window_end,
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.users.push(created);
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'STAFF_CREATED',
         entityType: 'users',
@@ -120,7 +101,6 @@ export function createStaffRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      const created = db.prepare(`SELECT id, employee_code, full_name, email, phone, role, territory_id, manager_id, is_active FROM users WHERE id = ?`).get(id);
       res.status(201).json({ data: created });
     } catch (err) {
       next(err);
@@ -133,41 +113,29 @@ export function createStaffRouter(db: DatabaseSync): Router {
       if (req.user!.role === 'staff' && req.user!.id !== id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot view another staff member profile');
       }
-      const user = db
-        .prepare(
-          `SELECT u.id, u.employee_code, u.full_name, u.email, u.phone, u.role, u.permissions_json,
-                  u.manager_id, m.full_name AS manager_name, u.territory_id, t.name AS territory_name,
-                  u.is_active, u.work_window_start, u.work_window_end, u.created_at
-           FROM users u
-           LEFT JOIN users m ON u.manager_id = m.id
-           LEFT JOIN territories t ON u.territory_id = t.id
-           WHERE u.id = ?`,
-        )
-        .get(id) as Record<string, unknown> | undefined;
-
+      const user = store.data.users.find((u) => u.id === id);
       if (!user) throw new ApiError(404, 'NOT_FOUND', 'Staff member not found');
 
-      const attendance = db.prepare(`SELECT * FROM attendance WHERE user_id = ? ORDER BY attendance_date DESC LIMIT 20`).all(id);
-      const visits = db
-        .prepare(
-          `SELECT v.*, d.business_name AS dealer_name FROM dealer_visits v JOIN dealers d ON v.dealer_id = d.id WHERE v.staff_id = ? ORDER BY v.check_in_at DESC LIMIT 20`,
-        )
-        .all(id);
-      const orders = db
-        .prepare(
-          `SELECT o.*, d.business_name AS dealer_name FROM sales_orders o JOIN dealers d ON o.dealer_id = d.id WHERE o.staff_id = ? ORDER BY o.created_at DESC LIMIT 20`,
-        )
-        .all(id);
-      const collections = db
-        .prepare(
-          `SELECT c.*, d.business_name AS dealer_name FROM collections c JOIN dealers d ON c.dealer_id = d.id WHERE c.staff_id = ? ORDER BY c.created_at DESC LIMIT 20`,
-        )
-        .all(id);
+      const attendance = store.data.attendance.filter((a) => a.user_id === id).slice(0, 20);
+      const visits = store.data.dealer_visits
+        .filter((v) => v.staff_id === id)
+        .map((v) => ({ ...v, dealer_name: store.data.dealers.find((d) => d.id === v.dealer_id)?.business_name ?? '' }))
+        .slice(0, 20);
+      const orders = store.data.sales_orders
+        .filter((o) => o.staff_id === id)
+        .map((o) => ({ ...o, dealer_name: store.data.dealers.find((d) => d.id === o.dealer_id)?.business_name ?? '' }))
+        .slice(0, 20);
+      const collections = store.data.collections
+        .filter((c) => c.staff_id === id)
+        .map((c) => ({ ...c, dealer_name: store.data.dealers.find((d) => d.id === c.dealer_id)?.business_name ?? '' }))
+        .slice(0, 20);
 
       res.json({
         data: {
           ...user,
-          permissions: JSON.parse((user.permissions_json as string) || '[]'),
+          manager_name: store.data.users.find((m) => m.id === user.manager_id)?.full_name ?? null,
+          territory_name: store.data.territories.find((t) => t.id === user.territory_id)?.name ?? null,
+          permissions: JSON.parse(user.permissions_json || '[]'),
           attendance,
           visits,
           orders,
@@ -182,53 +150,28 @@ export function createStaffRouter(db: DatabaseSync): Router {
   router.patch('/:id', requireAuth, requireRole('owner', 'admin'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const existing = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+      const existing = store.data.users.find((u) => u.id === id);
       if (!existing) throw new ApiError(404, 'NOT_FOUND', 'Staff member not found');
 
       const body = updateStaffSchema.parse(req.body);
-      const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE users SET
-          employee_code = COALESCE(?, employee_code),
-          full_name = COALESCE(?, full_name),
-          email = COALESCE(?, email),
-          phone = COALESCE(?, phone),
-          role = COALESCE(?, role),
-          permissions_json = COALESCE(?, permissions_json),
-          manager_id = ?,
-          territory_id = ?,
-          work_window_start = COALESCE(?, work_window_start),
-          work_window_end = COALESCE(?, work_window_end),
-          updated_at = ?
-         WHERE id = ?`,
-      ).run(
-        body.employee_code ?? null,
-        body.full_name ?? null,
-        body.email ?? null,
-        body.phone ?? null,
-        body.role ?? null,
-        body.permissions ? JSON.stringify(body.permissions) : null,
-        body.manager_id !== undefined ? body.manager_id : (existing.manager_id as string | null),
-        body.territory_id !== undefined ? body.territory_id : (existing.territory_id as string | null),
-        body.work_window_start ?? null,
-        body.work_window_end ?? null,
-        now,
-        id,
-      );
+      Object.assign(existing, {
+        ...body,
+        permissions_json: body.permissions ? JSON.stringify(body.permissions) : existing.permissions_json,
+        updated_at: new Date().toISOString(),
+      });
+      store.save();
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'STAFF_UPDATED',
         entityType: 'users',
         entityId: id,
-        oldValues: { role: existing.role, territory_id: existing.territory_id, manager_id: existing.manager_id },
         newValues: body,
         ipAddress: req.ip,
         correlationId: req.correlationId,
       });
 
-      const updated = db.prepare(`SELECT id, employee_code, full_name, email, phone, role, territory_id, manager_id, is_active FROM users WHERE id = ?`).get(id);
-      res.json({ data: updated });
+      res.json({ data: existing });
     } catch (err) {
       next(err);
     }
@@ -240,10 +183,17 @@ export function createStaffRouter(db: DatabaseSync): Router {
       if (id === req.user!.id) {
         throw new ApiError(400, 'CANNOT_SELF_DEACTIVATE', 'You cannot deactivate your own account');
       }
-      const now = new Date().toISOString();
-      db.prepare(`UPDATE users SET is_active = 0, updated_at = ? WHERE id = ?`).run(now, id);
-      db.prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(now, id);
-      writeAuditLog(db, {
+      const user = store.data.users.find((u) => u.id === id);
+      if (user) {
+        const now = new Date().toISOString();
+        user.is_active = 0;
+        user.updated_at = now;
+        for (const s of store.data.sessions) {
+          if (s.user_id === id && !s.revoked_at) s.revoked_at = now;
+        }
+        store.save();
+      }
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'STAFF_DEACTIVATED',
         entityType: 'users',
@@ -261,9 +211,13 @@ export function createStaffRouter(db: DatabaseSync): Router {
   router.post('/:id/reactivate', requireAuth, requireRole('owner', 'admin'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const now = new Date().toISOString();
-      db.prepare(`UPDATE users SET is_active = 1, updated_at = ? WHERE id = ?`).run(now, id);
-      writeAuditLog(db, {
+      const user = store.data.users.find((u) => u.id === id);
+      if (user) {
+        user.is_active = 1;
+        user.updated_at = new Date().toISOString();
+        store.save();
+      }
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'STAFF_REACTIVATED',
         entityType: 'users',

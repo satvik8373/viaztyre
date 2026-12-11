@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
-import type { DatabaseSync } from '../db/connection.js';
+import type { JsonStore } from '../db/store.js';
 import { ApiError } from '../middleware/error.js';
 import { createAuthMiddleware, requireRole, resolveScopedStaffId, type AuthedRequest } from '../middleware/auth.js';
 import { createNotification, writeAuditLog } from '../utils/audit.js';
@@ -21,46 +21,46 @@ const tourPlanSchema = z.object({
     .min(1),
 });
 
-export function createToursRouter(db: DatabaseSync): Router {
+export function createToursRouter(store: JsonStore): Router {
   const router = Router();
-  const requireAuth = createAuthMiddleware(db);
+  const requireAuth = createAuthMiddleware(store);
 
   router.get('/', requireAuth, (req: AuthedRequest, res, next) => {
     try {
       const date = (req.query.date as string) || '';
       const staffId = resolveScopedStaffId(req.user!, req.query.staffId as string | undefined);
 
-      let sql = `
-        SELECT tp.*, u.full_name AS staff_name, u.employee_code, t.name AS territory_name
-        FROM tour_plans tp
-        JOIN users u ON tp.staff_id = u.id
-        LEFT JOIN territories t ON u.territory_id = t.id
-        WHERE 1=1
-      `;
-      const params: string[] = [];
-      if (date) {
-        sql += ` AND tp.plan_date = ?`;
-        params.push(date);
-      }
-      if (staffId) {
-        sql += ` AND tp.staff_id = ?`;
-        params.push(staffId);
-      }
-      sql += ` ORDER BY tp.plan_date DESC`;
+      let plans = store.data.tour_plans.slice();
+      if (date) plans = plans.filter((p) => p.plan_date === date);
+      if (staffId) plans = plans.filter((p) => p.staff_id === staffId);
+      plans.sort((a, b) => b.plan_date.localeCompare(a.plan_date));
 
-      const plans = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
-      const itemStmt = db.prepare(
-        `SELECT tpi.*, d.business_name AS dealer_name, d.city, d.phone, d.address_line, d.latitude, d.longitude
-         FROM tour_plan_items tpi
-         JOIN dealers d ON tpi.dealer_id = d.id
-         WHERE tpi.tour_plan_id = ?
-         ORDER BY tpi.sequence_no ASC`,
-      );
-
-      const enriched = plans.map((p) => ({
-        ...p,
-        items: itemStmt.all(p.id as string),
-      }));
+      const enriched = plans.map((p) => {
+        const u = store.data.users.find((x) => x.id === p.staff_id);
+        const t = u?.territory_id ? store.data.territories.find((x) => x.id === u.territory_id) : null;
+        const items = store.data.tour_plan_items
+          .filter((it) => it.tour_plan_id === p.id)
+          .sort((a, b) => a.sequence_no - b.sequence_no)
+          .map((it) => {
+            const d = store.data.dealers.find((x) => x.id === it.dealer_id);
+            return {
+              ...it,
+              dealer_name: d?.business_name ?? '',
+              city: d?.city ?? '',
+              phone: d?.phone ?? '',
+              address_line: d?.address_line ?? '',
+              latitude: d?.latitude ?? null,
+              longitude: d?.longitude ?? null,
+            };
+          });
+        return {
+          ...p,
+          staff_name: u?.full_name ?? '',
+          employee_code: u?.employee_code ?? '',
+          territory_name: t?.name ?? null,
+          items,
+        };
+      });
 
       res.json({ data: enriched });
     } catch (err) {
@@ -74,10 +74,9 @@ export function createToursRouter(db: DatabaseSync): Router {
       if (req.user!.role === 'staff' && body.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Staff can only propose tour plans for themselves');
       }
-
-      const existing = db
-        .prepare(`SELECT id FROM tour_plans WHERE staff_id = ? AND plan_date = ?`)
-        .get(body.staff_id, body.plan_date);
+      const existing = store.data.tour_plans.find(
+        (p) => p.staff_id === body.staff_id && p.plan_date === body.plan_date,
+      );
       if (existing) {
         throw new ApiError(409, 'DUPLICATE_TOUR_PLAN', 'A tour plan already exists for this staff member on the selected date');
       }
@@ -86,33 +85,37 @@ export function createToursRouter(db: DatabaseSync): Router {
       const now = new Date().toISOString();
       const status = req.user!.role === 'staff' ? 'submitted' : 'published';
 
-      db.prepare(
-        `INSERT INTO tour_plans (id, plan_date, staff_id, created_by, status, notes, approved_by, approved_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
+      const created = {
         id,
-        body.plan_date,
-        body.staff_id,
-        req.user!.id,
+        plan_date: body.plan_date,
+        staff_id: body.staff_id,
+        created_by: req.user!.id,
         status,
-        body.notes ?? null,
-        status === 'published' ? req.user!.id : null,
-        status === 'published' ? now : null,
-        now,
-        now,
-      );
+        notes: body.notes ?? null,
+        approved_by: status === 'published' ? req.user!.id : null,
+        approved_at: status === 'published' ? now : null,
+        created_at: now,
+        updated_at: now,
+      };
+      store.data.tour_plans.push(created);
 
-      const insertItem = db.prepare(
-        `INSERT INTO tour_plan_items (id, tour_plan_id, dealer_id, sequence_no, purpose, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'planned', ?, ?)`,
-      );
-      for (const item of body.items) {
-        insertItem.run(uuidv4(), id, item.dealer_id, item.sequence_no, item.purpose, now, now);
-      }
+      const items = body.items.map((item) => ({
+        id: uuidv4(),
+        tour_plan_id: id,
+        dealer_id: item.dealer_id,
+        sequence_no: item.sequence_no,
+        purpose: item.purpose,
+        status: 'planned',
+        skip_reason: null,
+        created_at: now,
+        updated_at: now,
+      }));
+      store.data.tour_plan_items.push(...items);
+      store.save();
 
       if (status === 'published' && body.staff_id !== req.user!.id) {
         createNotification(
-          db,
+          store,
           body.staff_id,
           'tour_assigned',
           `Tour Plan Assigned (${body.plan_date})`,
@@ -122,7 +125,7 @@ export function createToursRouter(db: DatabaseSync): Router {
         );
       }
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'TOUR_PLAN_CREATED',
         entityType: 'tour_plans',
@@ -132,9 +135,7 @@ export function createToursRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      const created = db.prepare(`SELECT * FROM tour_plans WHERE id = ?`).get(id);
-      const items = db.prepare(`SELECT * FROM tour_plan_items WHERE tour_plan_id = ? ORDER BY sequence_no ASC`).all(id);
-      res.status(201).json({ data: { ...(created as object), items } });
+      res.status(201).json({ data: { ...created, items } });
     } catch (err) {
       next(err);
     }
@@ -143,19 +144,18 @@ export function createToursRouter(db: DatabaseSync): Router {
   router.post('/:id/assign', requireAuth, requireRole('owner', 'admin', 'manager'), (req: AuthedRequest, res, next) => {
     try {
       const id = String(req.params.id);
-      const now = new Date().toISOString();
-      const plan = db.prepare(`SELECT * FROM tour_plans WHERE id = ?`).get(id) as { staff_id: string; plan_date: string } | undefined;
+      const plan = store.data.tour_plans.find((p) => p.id === id);
       if (!plan) throw new ApiError(404, 'NOT_FOUND', 'Tour plan not found');
 
-      db.prepare(`UPDATE tour_plans SET status = 'published', approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`).run(
-        req.user!.id,
-        now,
-        now,
-        id,
-      );
+      const now = new Date().toISOString();
+      plan.status = 'published';
+      plan.approved_by = req.user!.id;
+      plan.approved_at = now;
+      plan.updated_at = now;
+      store.save();
 
       createNotification(
-        db,
+        store,
         plan.staff_id,
         'tour_assigned',
         `Tour Plan Published (${plan.plan_date})`,
@@ -164,7 +164,7 @@ export function createToursRouter(db: DatabaseSync): Router {
         id,
       );
 
-      writeAuditLog(db, {
+      writeAuditLog(store, {
         actorId: req.user!.id,
         action: 'TOUR_PLAN_PUBLISHED',
         entityType: 'tour_plans',
@@ -173,7 +173,7 @@ export function createToursRouter(db: DatabaseSync): Router {
         correlationId: req.correlationId,
       });
 
-      res.json({ data: db.prepare(`SELECT * FROM tour_plans WHERE id = ?`).get(id) });
+      res.json({ data: plan });
     } catch (err) {
       next(err);
     }
@@ -184,18 +184,18 @@ export function createToursRouter(db: DatabaseSync): Router {
       const id = String(req.params.id);
       const itemId = String(req.params.itemId);
       const { reason } = z.object({ reason: z.string().min(3) }).parse(req.body);
-      const plan = db.prepare(`SELECT staff_id FROM tour_plans WHERE id = ?`).get(id) as { staff_id: string } | undefined;
+      const plan = store.data.tour_plans.find((p) => p.id === id);
       if (!plan) throw new ApiError(404, 'NOT_FOUND', 'Tour plan not found');
       if (req.user!.role === 'staff' && plan.staff_id !== req.user!.id) {
         throw new ApiError(403, 'FORBIDDEN', 'Cannot modify another staff member tour');
       }
-
-      db.prepare(`UPDATE tour_plan_items SET status = 'skipped', skip_reason = ?, updated_at = ? WHERE id = ? AND tour_plan_id = ?`).run(
-        reason,
-        new Date().toISOString(),
-        itemId,
-        id,
-      );
+      const item = store.data.tour_plan_items.find((it) => it.id === itemId && it.tour_plan_id === id);
+      if (item) {
+        item.status = 'skipped';
+        item.skip_reason = reason;
+        item.updated_at = new Date().toISOString();
+        store.save();
+      }
       res.json({ success: true });
     } catch (err) {
       next(err);
